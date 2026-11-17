@@ -1,17 +1,30 @@
+import logging
 import platform
 import sys
+import tarfile
 import threading
 from datetime import datetime
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as package_version
 from os import process_cpu_count, rmdir, scandir
 from pathlib import Path
+from shutil import move
 from subprocess import DEVNULL, PIPE, SubprocessError, run
 
-excluded_directories = frozenset({"Bin", "Leftover", "_internal", "Extracted-Addons"})
+logger = logging.getLogger("workshop.utils")
+
+excluded_directories = frozenset(
+    {"Bin", "Leftover", "_internal", "Extracted-Addons", "Failed-Extracts"}
+)
+
+strict_mode = False
 
 _unique_name_lock = threading.Lock()
 _reserved_paths = set()
+
+
+def strict_enabled():
+    return strict_mode
 
 
 def _git_commit():
@@ -82,6 +95,7 @@ def extraction_workers(max_workers, cores=None):
 def _sevenzip_pass(seven_zip_path, archive_path, output_dir):
     result = run(
         [str(seven_zip_path), "x", str(archive_path), f"-o{output_dir}", "-y"],
+        stdin=DEVNULL,
         stdout=DEVNULL,
         stderr=PIPE,
         text=True,
@@ -103,29 +117,195 @@ def _single_inner_tar(output_dir):
     return None
 
 
+LEGACY_BIN_TRAILING_DATA = "There are some data after the end of the payload data"
+_SEVENZIP_SECTION_HEADERS = frozenset({"ERRORS:", "WARNINGS:"})
+
+
+def _legacy_only(returncode, message):
+    if returncode != 2 or not message:
+        return False
+
+    lines = [
+        line.strip()
+        for line in message.splitlines()
+        if line.strip() and line.strip() not in _SEVENZIP_SECTION_HEADERS
+    ]
+
+    return bool(lines) and all(LEGACY_BIN_TRAILING_DATA in line for line in lines)
+
+
+def _is_fatal(returncode, message):
+    if returncode == 0:
+        return False
+    if not message:
+        return True
+    if returncode == 1:
+        return False
+    return not _legacy_only(returncode, message)
+
+
+def _tar_is_complete(tar_path, output_dir):
+    try:
+        total = Path(tar_path).stat().st_size
+    except OSError:
+        return False
+
+    output_root = Path(output_dir).resolve()
+    offset = 0
+
+    with open(tar_path, "rb") as tar:
+        while offset < total:
+            if total - offset < 512:
+                tar.seek(offset)
+                return not tar.read().strip(b"\x00")
+
+            tar.seek(offset)
+            header = tar.read(512)
+
+            if header == b"\x00" * 512:
+                return True
+
+            try:
+                entry = tarfile.TarInfo.frombuf(header, "utf-8", "surrogateescape")
+            except tarfile.HeaderError:
+                return False
+
+            offset += 512
+            data_end = offset + entry.size
+
+            if entry.size < 0 or data_end > total:
+                return False
+
+            if entry.isfile():
+                try:
+                    extracted = (Path(output_dir) / entry.name).resolve()
+                    inside = extracted.is_relative_to(output_root)
+                except OSError:
+                    return False
+
+                # shortcut: names 7-Zip rewrites are compared by their tar name,
+                # a sanitized good archive fails closed; scan output dirs instead
+                # only if reports show legitimate archives being rejected.
+                if not inside:
+                    return False
+
+                try:
+                    if (
+                        not extracted.is_file()
+                        or extracted.stat().st_size != entry.size
+                    ):
+                        return False
+                except OSError:
+                    return False
+
+            next_offset = offset + -(-entry.size // 512) * 512
+
+            if next_offset > total:
+                tar.seek(data_end)
+                return not tar.read().strip(b"\x00")
+
+            offset = next_offset
+
+    return True
+
+
+def _tar_failure_reason(where):
+    if where == "inner":
+        return "The archive is damaged or incomplete: the tar file inside it is missing data."
+    return "The tar file is damaged or incomplete: some file data is missing."
+
+
+def sevenzip_warning_text(kind, message):
+    if kind is None:
+        return None
+    if kind == "legacy":
+        return (
+            f"7-Zip reported: {message}. This is normal for legacy .bin addons, "
+            "the files were extracted successfully."
+        )
+    if kind == "warning":
+        return (
+            f"7-Zip reported: {message}. The files were extracted, "
+            "but some items may be incomplete."
+        )
+    if kind == "truncated":
+        return (
+            "The archive was cut off at the end, "
+            "but every file was extracted completely."
+        )
+    if kind == "checksum":
+        return (
+            "A checksum in the archive did not match, but every file was "
+            "extracted completely. Check the files before use."
+        )
+    return message
+
+
+def _last_message_line(message):
+    lines = [line.strip() for line in message.splitlines() if line.strip()]
+
+    if not lines:
+        return "the file is damaged or is not a supported archive"
+
+    return lines[-1].removeprefix("ERROR: ").strip()
+
+
 def run_sevenzip_extraction(seven_zip_path, archive_path, output_dir):
     output_dir = Path(output_dir)
+    archive_path = Path(archive_path)
+
     returncode, message = _sevenzip_pass(seven_zip_path, archive_path, output_dir)
-    extracted = any(output_dir.iterdir())
+    inner_tar = _single_inner_tar(output_dir)
+    inner_code = inner_message = None
 
-    if extracted:
-        inner_tar = _single_inner_tar(output_dir)
-        if inner_tar is not None:
-            inner_code, inner_message = _sevenzip_pass(
-                seven_zip_path, inner_tar, output_dir
+    if inner_tar is not None:
+        inner_code, inner_message = _sevenzip_pass(
+            seven_zip_path, inner_tar, output_dir
+        )
+
+    codes = [returncode] + ([inner_code] if inner_code is not None else [])
+    messages = " ".join(part for part in (message, inner_message) if part)
+
+    if inner_tar is not None:
+        if not _tar_is_complete(inner_tar, output_dir):
+            return False, None, codes[-1], _tar_failure_reason("inner")
+
+        extracted = any(entry != inner_tar for entry in output_dir.iterdir())
+
+        if extracted:
+            inner_tar.unlink()
+    elif archive_path.name.lower().endswith(".tar"):
+        if not _tar_is_complete(archive_path, output_dir):
+            return False, None, returncode, _tar_failure_reason("tar")
+
+        extracted = any(output_dir.iterdir())
+    else:
+        # shortcut: a zip cut only in its central directory keeps every file
+        # complete but still fails here; add local-header verification if that
+        # shows up in reports.
+        if _is_fatal(returncode, message):
+            return (
+                False,
+                None,
+                returncode,
+                f"7-Zip could not extract it. Details: {_last_message_line(message)}",
             )
-            if any(entry != inner_tar for entry in output_dir.iterdir()):
-                inner_tar.unlink()
-                extracted = True
-                returncode, message = inner_code, inner_message
-            elif inner_code >= 2:
-                extracted = False
-                returncode, message = inner_code, inner_message
 
-    # ponytail: content presence is the truth signal because 7-Zip exits with
-    # code 2 on legacy .bin addons (trailing bytes after the lzma payload) even
-    # though extraction succeeds; upgrade path: run `7z t` for full crc checks.
-    return extracted, returncode, message
+        extracted = any(output_dir.iterdir())
+
+    if not extracted:
+        return False, None, codes[-1], "nothing was extracted"
+
+    if any(codes):
+        if all(code <= 1 for code in codes):
+            kind = "warning"
+        elif _legacy_only(returncode, message):
+            kind = "legacy"
+        else:
+            kind = "checksum" if "crc" in messages.lower() else "truncated"
+        return True, kind, next(code for code in codes if code), messages
+
+    return True, None, 0, messages
 
 
 def format_time(seconds):
@@ -229,6 +409,54 @@ def unique_name(file_path):
                 return candidate
 
             counter += 1
+
+
+def record_failure(source, partial, reason):
+    source = Path(source)
+    failed_dir = source.parent / "Failed-Extracts"
+
+    try:
+        failed_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        logger.warning("Could not create %s: %s", failed_dir, exc)
+        return
+
+    if source.exists():
+        try:
+            move(str(source), str(unique_name(failed_dir / source.name)))
+        except OSError as exc:
+            logger.warning("Could not move %s to %s: %s", source, failed_dir, exc)
+
+    partials = partial if isinstance(partial, (list, tuple)) else [partial]
+
+    for path in partials:
+        if not path:
+            continue
+
+        path = Path(path)
+
+        try:
+            empty = path.is_dir() and not any(path.iterdir())
+        except OSError:
+            empty = False
+
+        if not path.exists() or empty:
+            continue
+
+        try:
+            move(str(path), str(unique_name(failed_dir / path.name)))
+        except OSError as exc:
+            logger.warning("Could not move %s to %s: %s", path, failed_dir, exc)
+
+    timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+    try:
+        with (failed_dir / "extraction-errors.log").open(
+            "a", encoding="utf-8"
+        ) as log_file:
+            log_file.write(f"[{timestamp}]\nFile: {source.name}\nReason: {reason}\n\n")
+    except OSError as exc:
+        logger.warning("Could not write the failure log in %s: %s", failed_dir, exc)
 
 
 def remove_empty_directories(directory, excluded=excluded_directories):

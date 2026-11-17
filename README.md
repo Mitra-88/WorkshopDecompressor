@@ -129,6 +129,8 @@ You do not have to work that out yourself. Before an extraction starts, the prog
 
 - The very first launch of a newly downloaded or built version can sit on a blank window for several seconds (up to 15s with strict antivirus): the single executable unpacks itself while your antivirus inspects it. Every start after that takes about a second.
 - Legacy addons (`.bin`) sometimes make 7-Zip print a scary "data after the end of the payload data" message. That is normal: the files still extract fine, and the tool reports it as a warning instead of a failure.
+- **Three results:** success means every file came out complete and every checksum that exists matched. A warning means the files came out complete, but the archive was cut off at the end or a checksum did not match; the summary says which. A failure means data is missing or broken, so the source and its partial output move to `Failed-Extracts`.
+- **Strict Mode** is off by default. Turn it on with `[5]` to treat every warning as a failure for that session, for example to reject an archive that was cut off at the end instead of keeping it.
 - The folder you run it from needs to be writable. The tool checks this up front and tells you if it isn't.
 - On Linux and macOS, run `chmod +x WorkshopDecompressor` once so the program is allowed to start. The bundled tools fix their own permissions automatically.
 - Colors follow the `NO_COLOR` standard: set that environment variable to any non-empty value and the interface drops ANSI colors while keeping bold and underline styling.
@@ -140,9 +142,9 @@ You do not have to work that out yourself. Before an extraction starts, the prog
 
 <img src="Assets/steamcmd-preview.png" alt="Program placed in the SteamCMD addon folder" width="900">
 
-3. Run it and pick an option: `[1]` extracts addons, `[2]` extracts archives, `[3]` shows help.
+3. Run it and pick an option: `[1]` extracts addons, `[2]` extracts archives, `[3]` shows help, `[5]` toggles strict mode, `[6]` exits.
 
-**When it's finished:** everything you unpacked is in the `Extracted-Addons` folder (or a folder right next to each archive). Your original files are safely kept in `Leftover`, think of it as a backup copy. Once you're happy everything worked, delete `Leftover` to clean up.
+**When it's finished:** everything you unpacked is in the `Extracted-Addons` folder (or a folder right next to each archive). Originals move to `Leftover` after a successful extraction, think of it as a backup copy. Anything that could not be extracted, together with its partial output, moves to a `Failed-Extracts` folder beside it, and the `extraction-errors.log` there records the file, the reason and the time. Nothing is deleted. Once you're happy everything worked, delete `Leftover` and `Failed-Extracts` to clean up.
 
 ## Building from Source
 

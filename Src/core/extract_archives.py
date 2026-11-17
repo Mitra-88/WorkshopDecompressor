@@ -12,8 +12,11 @@ from utils import (
     extraction_workers,
     format_time,
     plural,
+    record_failure,
     remove_empty_directories,
     run_sevenzip_extraction,
+    sevenzip_warning_text,
+    strict_enabled,
     unique_name,
 )
 
@@ -78,6 +81,7 @@ def find_archives(start_dir="."):
 
 def extract_archive(archive_path, leftover_dir, seven_zip_path):
     archive_path = Path(archive_path)
+    output_dir = None
 
     try:
         extension = _get_archive_extension(archive_path.name)
@@ -85,17 +89,22 @@ def extract_archive(archive_path, leftover_dir, seven_zip_path):
         output_dir = unique_name(stem)
         output_dir.mkdir(parents=True, exist_ok=True)
 
-        extracted, returncode, message = run_sevenzip_extraction(
+        ok, kind, _returncode, message = run_sevenzip_extraction(
             seven_zip_path, archive_path, output_dir
         )
 
-        if not extracted:
-            raise RuntimeError(f"7-Zip failed: {message}")
+        if not ok:
+            raise RuntimeError(message)
 
-        warning = None
-        if returncode:
-            warning = f"7-Zip reported: {message}"
-            logger.warning("Extracted %s, but %s", archive_path.name, message)
+        warning = sevenzip_warning_text(kind, message)
+
+        if warning and strict_enabled():
+            raise RuntimeError(
+                f"Strict mode turned a warning into a failure. {warning}"
+            )
+
+        if warning:
+            logger.warning("Extracted %s. %s", archive_path.name, warning)
 
         dest = leftover_dir / archive_path.name
 
@@ -120,6 +129,7 @@ def extract_archive(archive_path, leftover_dir, seven_zip_path):
             "file": archive_path,
             "success": False,
             "error": error_msg,
+            "partial": output_dir,
         }
 
 
@@ -164,6 +174,11 @@ def _process_parallel_archives(
                 if not outcome["success"]:
                     failures.append(outcome)
                     _log_archive_failure(outcome)
+                    record_failure(
+                        outcome["file"],
+                        outcome.get("partial"),
+                        outcome.get("error") or "Unknown cause.",
+                    )
                 elif outcome.get("warning"):
                     warnings.append(
                         {"file": Path(source), "message": outcome["warning"]}
@@ -191,6 +206,9 @@ def run_archive_extraction(progress_factory=None, seven_zip_path=None):
             "found": 0,
             "processed": 0,
             "directories_cleaned": 0,
+            "succeeded": 0,
+            "warned": 0,
+            "failed": 0,
             "warnings": [],
             "failures": [],
         }
@@ -222,7 +240,11 @@ def run_archive_extraction(progress_factory=None, seven_zip_path=None):
         seven_zip_path,
         progress_factory,
     )
-    logger.info("Extracted %d of %s", processed, plural(len(archives), "archive"))
+    logger.info(
+        "Extracted %d of %s",
+        processed - len(failures),
+        plural(len(archives), "archive"),
+    )
 
     logger.info("[3/3] Cleaning up...")
     deleted_dirs_count = remove_empty_directories(".")
@@ -241,6 +263,9 @@ def run_archive_extraction(progress_factory=None, seven_zip_path=None):
         "found": len(archives),
         "processed": processed,
         "directories_cleaned": deleted_dirs_count,
+        "succeeded": processed - len(warnings) - len(failures),
+        "warned": len(warnings),
+        "failed": len(failures),
         "warnings": warnings,
         "failures": failures,
     }

@@ -139,6 +139,22 @@ def _key_value_table(rows):
 _MAX_LISTED_FAILURES = 5
 
 
+def _add_outcome_rows(table, label, items, style):
+    for item in items[:_MAX_LISTED_FAILURES]:
+        table.add_row(
+            Text(f"{label}: {item['file'].name}", style=style),
+            Text(item.get("message") or item.get("error") or "Unknown cause."),
+        )
+
+    more = len(items) - _MAX_LISTED_FAILURES
+
+    if more > 0:
+        table.add_row(
+            Text(f"+{more} more {label.lower()}", style=style),
+            Text("See the log lines above."),
+        )
+
+
 def _summary_panel(title, rows, failures, warnings):
     border_style = "success"
     panel_title = title
@@ -160,30 +176,15 @@ def _summary_panel(title, rows, failures, warnings):
         Text(str(len(failures)), style="error" if failures else None),
     )
 
+    _add_outcome_rows(table, "Warning", warnings, "warning")
+    _add_outcome_rows(table, "Failed", failures, "error")
+
     if failures:
-        names = [failure["file"].name for failure in failures[:_MAX_LISTED_FAILURES]]
-        more = len(failures) - len(names)
-        listed = ", ".join(names)
-
-        if more > 0:
-            listed += f" (+{more} more)"
-
         table.add_row(
-            Text("Failed files", style="table.label"),
-            Text(listed, style="error"),
-        )
-        table.add_row(
-            Text("Details", style="table.label"),
+            Text("Failed-Extracts", style="table.label"),
             Text(
-                "See the red log lines above for the reason each file failed.",
-                style="muted",
-            ),
-        )
-    elif warnings:
-        table.add_row(
-            Text("Details", style="table.label"),
-            Text(
-                "Everything extracted. See the yellow log lines above for details.",
+                "Failed files and their partial output were moved to 'Failed-Extracts' "
+                "beside each source. A log there records the reason and the time.",
                 style="muted",
             ),
         )
@@ -269,11 +270,11 @@ def render_help():
     help_text.append("Menu options\n", style="info")
     help_text.append("[1] Extract Addons: ", style="menu.label")
     help_text.append(
-        "processes .bin and .gma files into 'Extracted-Addons'; originals move to 'Leftover'.\n"
+        "processes .bin and .gma files into 'Extracted-Addons'. Successful originals move to 'Leftover'; failures move with their partial output to 'Failed-Extracts', with a log beside them.\n"
     )
     help_text.append("[2] Extract Archives: ", style="menu.label")
     help_text.append(
-        "unpacks .zip, .rar, .7z, .tar and .tar.gz/.xz/.bz2 files into a folder named after each archive; originals move to 'Leftover'.\n"
+        "unpacks .zip, .rar, .7z, .tar and .tar.gz/.xz/.bz2 files into a folder named after each archive, with the same 'Leftover' and 'Failed-Extracts' handling.\n"
     )
     help_text.append("[3] Help: ", style="menu.label")
     help_text.append("shows this guide.\n")
@@ -281,7 +282,11 @@ def render_help():
     help_text.append(
         "shows version, build date and system details, useful for bug reports.\n"
     )
-    help_text.append("[5] Exit: ", style="menu.label")
+    help_text.append("[5] Strict Mode: ", style="menu.label")
+    help_text.append(
+        "turns every extraction warning into a failure for this session, so cut-off archives and checksum mismatches are rejected instead of kept (off by default).\n"
+    )
+    help_text.append("[6] Exit: ", style="menu.label")
     help_text.append("closes the program.\n\n")
 
     help_text.append("Tips\n", style="info")
@@ -290,6 +295,9 @@ def render_help():
         "• If 7-Zip or fastgmad are missing, the tool will prompt for their paths.\n"
     )
     help_text.append("• Drag and drop a file into this window to enter its path.\n")
+    help_text.append(
+        "• A warning means the files were extracted but something needs a look; the summary says what happened.\n"
+    )
     help_text.append(
         "• Empty directories are cleaned up automatically after extraction."
     )
@@ -550,6 +558,7 @@ def render_addon_summary(summary):
         ("Time", summary.get("elapsed", "")),
         (".bin files", summary.get("bin_processed", 0)),
         (".gma files", summary.get("gma_processed", 0)),
+        ("Succeeded", summary.get("succeeded", 0)),
         ("Renamed", summary.get("renamed", 0)),
         ("Dirs cleaned", summary.get("directories_cleaned", 0)),
         ("Output", "Extracted-Addons"),
@@ -579,6 +588,7 @@ def render_archive_summary(summary):
     rows = [
         ("Time", summary.get("elapsed", "")),
         ("Processed", summary.get("processed", 0)),
+        ("Succeeded", summary.get("succeeded", 0)),
         ("Output", "One folder per archive"),
         ("Directories cleaned", summary.get("directories_cleaned", 0)),
     ]

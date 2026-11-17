@@ -2,6 +2,7 @@ import logging
 import sys
 
 import ui
+import utils
 from extract_addons import main as extract_addons
 from extract_archives import main as extract_archives
 from update_check import start as start_update_check
@@ -16,13 +17,22 @@ from utils import (
 
 logger = logging.getLogger("workshop.cli")
 
-MENU_ITEMS = (
-    ("1", "Extract Addons", "Extract GMA and BIN addon files"),
-    ("2", "Extract Archives", "Extract ZIP, RAR, 7Z, TAR files"),
-    ("3", "Help", "Show help menu"),
-    ("4", "Build Info", "Show system and build info"),
-    ("5", "Exit", "Close program"),
-)
+
+def _menu_items():
+    strict_state = "on" if utils.strict_enabled() else "off"
+
+    return (
+        ("1", "Extract Addons", "Extract GMA and BIN addon files"),
+        ("2", "Extract Archives", "Extract ZIP, RAR, 7Z, TAR files"),
+        ("3", "Help", "Show help menu"),
+        ("4", "Build Info", "Show system and build info"),
+        (
+            "5",
+            "Strict Mode",
+            f"Treat warnings as failures (currently {strict_state})",
+        ),
+        ("6", "Exit", "Close program"),
+    )
 
 
 def _build_info():
@@ -46,6 +56,10 @@ def handle_choice(choice):
         case "4":
             ui.render_build_info(_build_info())
         case "5":
+            utils.strict_mode = not utils.strict_mode
+            state = "on" if utils.strict_mode else "off"
+            ui.render_message(f"Strict mode is now {state}.", "success")
+        case "6":
             ui.render_message("Exiting... Goodbye!", "success")
             sys.exit(0)
 
@@ -67,9 +81,9 @@ def main():
                 ui.render_update_notice(*notice)
 
             ui.render_spacer()
-            ui.render_menu(MENU_ITEMS)
+            ui.render_menu(_menu_items())
 
-            choice = ui.prompt_choice(("1", "2", "3", "4", "5"))
+            choice = ui.prompt_choice(("1", "2", "3", "4", "5", "6"))
 
             ui.render_spacer()
 

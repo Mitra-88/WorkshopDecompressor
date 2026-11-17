@@ -1,9 +1,12 @@
+import json
 import logging
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import nullcontext
+from functools import cache
+from os import sep
 from pathlib import Path
 from shutil import move
-from subprocess import DEVNULL, PIPE, run
+from subprocess import run
 from time import time
 
 import ui
@@ -13,8 +16,11 @@ from utils import (
     extraction_workers,
     format_time,
     plural,
+    record_failure,
     remove_empty_directories,
     run_sevenzip_extraction,
+    sevenzip_warning_text,
+    strict_enabled,
     unique_name,
 )
 
@@ -38,13 +44,14 @@ def _null_stage(stage, description, total):
     return nullcontext(lambda: None)
 
 
-def _outcome(file, success, returncode=None, error=None, warning=None):
+def _outcome(file, success, returncode=None, error=None, warning=None, partial=None):
     return {
         "file": file,
         "success": success,
         "returncode": returncode,
         "error": error,
         "warning": warning,
+        "partial": partial,
     }
 
 
@@ -98,39 +105,101 @@ def add_extension_to_files_without_format(start_dir="."):
     return renamed
 
 
+_FASTMAD_SUMMARY_FIELDS = ("entries", "bad_names", "crc_checked", "crc_mismatch")
+
+
+def _read_fastgmad_summary(stdout):
+    try:
+        summary = json.loads(stdout)
+    except ValueError:
+        return None
+
+    if not isinstance(summary, dict) or summary.get("v") != 1:
+        return None
+
+    if not all(
+        isinstance(summary.get(field), int) for field in _FASTMAD_SUMMARY_FIELDS
+    ):
+        return None
+
+    return summary
+
+
+def _summary_warning(summary):
+    mismatched = summary["crc_mismatch"]
+
+    if not mismatched:
+        return None
+
+    return (
+        f"fastgmad reported: {plural(mismatched, 'file')} did not match "
+        f"{'its' if mismatched == 1 else 'their'} checksum and may be damaged. "
+        f"Check {'it' if mismatched == 1 else 'them'} before use."
+    )
+
+
+@cache
+def _strict_supported(fastgmad_path):
+    try:
+        result = run(
+            [fastgmad_path],
+            capture_output=True,
+            text=True,
+            errors="replace",
+            check=False,
+        )
+    except OSError:
+        return False
+
+    return "--strict" in result.stderr
+
+
+def _fastgmad_reason(stderr, returncode):
+    first = next((line.strip() for line in stderr.splitlines() if line.strip()), "")
+
+    if not first:
+        return f"it exited with code {returncode}"
+
+    if len(first) > 1 and first[0] in ("E", "W"):
+        first = first[1:]
+
+    return first
+
+
 def extract_bin_file(bin_file, seven_zip_path):
     bin_file = Path(bin_file)
+    extract_dir = None
 
     try:
         extract_dir = unique_name(bin_file.parent / "Extracted-Bin")
         extract_dir.mkdir(parents=True, exist_ok=True)
 
-        extracted, returncode, message = run_sevenzip_extraction(
+        ok, kind, returncode, message = run_sevenzip_extraction(
             seven_zip_path, bin_file, extract_dir
         )
 
-        if not extracted:
+        if not ok:
             return _outcome(
                 bin_file,
                 False,
                 returncode,
-                f"7-Zip could not extract this file. {message}",
+                message,
+                partial=extract_dir,
             )
 
-        warning = None
-        if returncode >= 2:
-            warning = (
-                f"7-Zip reported: {message}. This is normal for legacy .bin addons, "
-                "the files were extracted successfully."
-            )
-        elif returncode == 1:
-            warning = (
-                f"7-Zip reported: {message}. The files were extracted, "
-                "but some items may be incomplete."
+        warning = sevenzip_warning_text(kind, message)
+
+        if warning and strict_enabled():
+            return _outcome(
+                bin_file,
+                False,
+                returncode,
+                f"Strict mode turned a warning into a failure. {warning}",
+                partial=extract_dir,
             )
 
         if warning:
-            logger.warning("Extracted %s, but %s", bin_file.name, warning)
+            logger.warning("Extracted %s. %s", bin_file.name, warning)
 
         return _outcome(bin_file, True, returncode, warning=warning)
 
@@ -139,48 +208,74 @@ def extract_bin_file(bin_file, seven_zip_path):
             bin_file,
             False,
             error=f"Could not run 7-Zip ({exc}). Check that the executable exists and is not blocked.",
+            partial=extract_dir,
         )
 
 
 def extract_gma_file(gma_file, fastgmad_path):
     gma_file = Path(gma_file)
+    addon_dir = None
 
     try:
         addon_dir = unique_name(Path("Extracted-Addons") / "Addon")
         addon_dir.mkdir(parents=True, exist_ok=True)
 
+        command = [fastgmad_path, "extract"]
+
+        if strict_enabled() and _strict_supported(fastgmad_path):
+            command.append("--strict")
+
+        command += ["-file", str(gma_file), "-out", str(addon_dir)]
+
         result = run(
-            [
-                fastgmad_path,
-                "extract",
-                "-file",
-                str(gma_file),
-                "-out",
-                str(addon_dir),
-            ],
-            stdout=DEVNULL,
-            stderr=PIPE,
+            command,
+            capture_output=True,
             text=True,
             errors="replace",
             check=False,
         )
 
         if result.returncode != 0:
-            err_msg = result.stderr.strip() or f"exited with code {result.returncode}"
+            reason = _fastgmad_reason(result.stderr, result.returncode)
+            reason = reason.replace(f"{addon_dir}{sep}", "")
             return _outcome(
                 gma_file,
                 False,
                 result.returncode,
-                f"fastgmad could not extract this file. {err_msg}",
+                f"fastgmad could not extract this file. {reason}",
+                partial=addon_dir,
             )
 
-        return _outcome(gma_file, True, result.returncode)
+        summary = _read_fastgmad_summary(result.stdout)
+
+        if summary is None:
+            warning = (
+                "Checksums were not verified because this fastgmad build "
+                "does not report them."
+            )
+        else:
+            warning = _summary_warning(summary)
+
+        if warning and strict_enabled():
+            return _outcome(
+                gma_file,
+                False,
+                result.returncode,
+                f"Strict mode turned a warning into a failure. {warning}",
+                partial=addon_dir,
+            )
+
+        if warning:
+            logger.warning("Extracted %s. %s", gma_file.name, warning)
+
+        return _outcome(gma_file, True, result.returncode, warning=warning)
 
     except OSError as exc:
         return _outcome(
             gma_file,
             False,
             error=f"Could not run fastgmad ({exc}). Check that the executable exists and is not blocked.",
+            partial=addon_dir,
         )
 
 
@@ -250,6 +345,11 @@ def _process_parallel(
                 if not outcome["success"]:
                     failures.append(outcome)
                     _log_extraction_failure(outcome)
+                    record_failure(
+                        outcome["file"],
+                        outcome.get("partial"),
+                        outcome.get("error") or "Unknown cause.",
+                    )
                 elif outcome.get("warning"):
                     warnings.append(
                         {"file": Path(source), "message": outcome["warning"]}
@@ -305,7 +405,9 @@ def run_addon_extraction(exec_paths, progress_factory=None):
             "BIN",
         )
         logger.info(
-            "Extracted %d of %s", bin_processed, plural(len(bin_files), ".bin file")
+            "Extracted %d of %s",
+            bin_processed - len(bin_failures),
+            plural(len(bin_files), ".bin file"),
         )
     else:
         logger.info("Found 0 .bin files, skipping extraction")
@@ -340,13 +442,19 @@ def run_addon_extraction(exec_paths, progress_factory=None):
             "GMA",
         )
         logger.info(
-            "Extracted %d of %s", gma_processed, plural(len(gma_files), ".gma file")
+            "Extracted %d of %s",
+            gma_processed - len(gma_failures),
+            plural(len(gma_files), ".gma file"),
         )
     else:
         logger.info("Found 0 .gma files, skipping extraction")
 
     logger.info("[6/6] Moving processed files and cleaning up...")
-    moved_count = move_files_to_leftover(bin_files + gma_files, Path("Leftover"))
+    failures = bin_failures + gma_failures
+    warnings = bin_warnings + gma_warnings
+    failed_sources = {outcome["file"] for outcome in failures}
+    succeeded = [file for file in bin_files + gma_files if file not in failed_sources]
+    moved_count = move_files_to_leftover(succeeded, Path("Leftover"))
     cleaned_count = remove_empty_directories(".")
 
     if cleaned_count:
@@ -366,8 +474,11 @@ def run_addon_extraction(exec_paths, progress_factory=None):
         "renamed": renamed_count,
         "moved": moved_count,
         "directories_cleaned": cleaned_count,
-        "warnings": bin_warnings + gma_warnings,
-        "failures": bin_failures + gma_failures,
+        "succeeded": bin_processed + gma_processed - len(warnings) - len(failures),
+        "warned": len(warnings),
+        "failed": len(failures),
+        "warnings": warnings,
+        "failures": failures,
     }
 
     logger.info("Addon extraction completed in %s", summary["elapsed"])
