@@ -136,22 +136,11 @@ def _key_value_table(rows):
     return table
 
 
-_MAX_LISTED_FAILURES = 5
-
-
 def _add_outcome_rows(table, label, items, style):
-    for item in items[:_MAX_LISTED_FAILURES]:
+    for item in items:
         table.add_row(
             Text(f"{label}: {item['file'].name}", style=style),
             Text(item.get("message") or item.get("error") or "Unknown cause."),
-        )
-
-    more = len(items) - _MAX_LISTED_FAILURES
-
-    if more > 0:
-        table.add_row(
-            Text(f"+{more} more {label.lower()}", style=style),
-            Text("See the log lines above."),
         )
 
 
