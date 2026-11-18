@@ -2,10 +2,12 @@ import json
 import os
 import platform
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 from unittest import mock
 
@@ -274,6 +276,67 @@ class SafeExtractionTests(unittest.TestCase):
         archive = self.tmp / f"Sample-{percent}.tar.gz"
         archive.write_bytes(data[: int(len(data) * percent / 100)])
         return archive
+
+    def _make_zip(self, name, payloads, method=zipfile.ZIP_STORED):
+        path = self.tmp / name
+        with zipfile.ZipFile(path, "w", method) as bundle:
+            for index, payload in enumerate(payloads):
+                bundle.writestr(f"f{index}.bin", payload)
+        return path
+
+    def test_zip_central_directory_cut_is_a_warning(self):
+        payloads = [b"x" * 100_000, b"y" * 100_000, b"z" * 100_000]
+        archive = self._make_zip("cut-cd.zip", payloads, method=zipfile.ZIP_DEFLATED)
+        raw = archive.read_bytes()
+        archive.write_bytes(raw[: raw.index(b"PK\x01\x02")])
+        leftover = self.tmp / "Leftover"
+        leftover.mkdir()
+
+        outcome = extract_archives.extract_archive(archive, leftover, str(SEVEN_ZIP))
+
+        self.assertTrue(outcome["success"], outcome["error"])
+        self.assertIn("cut off at the end", outcome["warning"])
+        self.assertTrue((leftover / "cut-cd.zip").exists())
+
+        out = self.tmp / "cut-cd"
+        for index, payload in enumerate(payloads):
+            self.assertEqual((out / f"f{index}.bin").read_bytes(), payload)
+
+    def test_zip_cut_inside_second_file_fails_and_keeps_the_first(self):
+        payloads = [b"x" * 100_000, b"y" * 100_000, b"z" * 100_000]
+        archive = self._make_zip("cut-data.zip", payloads)
+        raw = archive.read_bytes()
+        archive.write_bytes(raw[: int(len(raw) * 0.6)])
+
+        summary = extract_archives.run_archive_extraction(seven_zip_path=str(SEVEN_ZIP))
+
+        self.assertEqual(summary["failed"], 1)
+        reason = summary["failures"][0]["error"]
+        self.assertIn('"f1.bin"', reason)
+        self.assertIn("cut off", reason)
+
+        failed = self.tmp / "Failed-Extracts"
+        self.assertTrue((failed / "cut-data.zip").exists())
+        self.assertEqual((failed / "cut-data" / "f0.bin").read_bytes(), payloads[0])
+
+    def test_zip_flipped_data_fails_and_names_the_file(self):
+        payloads = [b"x" * 100_000, b"y" * 100_000, b"z" * 100_000]
+        archive = self._make_zip("flip.zip", payloads)
+        raw = bytearray(archive.read_bytes())
+        name_length, extra_length = struct.unpack_from("<HH", raw, 26)
+        raw[30 + name_length + extra_length + 10] ^= 0xFF
+        archive.write_bytes(raw)
+
+        summary = extract_archives.run_archive_extraction(seven_zip_path=str(SEVEN_ZIP))
+
+        self.assertEqual(summary["failed"], 1)
+        reason = summary["failures"][0]["error"]
+        self.assertIn('"f0.bin"', reason)
+        self.assertIn("checksum", reason)
+
+        out = self.tmp / "Failed-Extracts" / "flip"
+        self.assertEqual((out / "f1.bin").read_bytes(), payloads[1])
+        self.assertEqual((out / "f2.bin").read_bytes(), payloads[2])
 
     def test_tar_gz_cut_at_the_end_warns_and_cut_inside_data_fails(self):
         for percent in (85, 97):

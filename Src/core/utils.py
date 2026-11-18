@@ -1,8 +1,10 @@
 import logging
 import platform
+import struct
 import sys
 import tarfile
 import threading
+import zlib
 from datetime import datetime
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as package_version
@@ -233,6 +235,8 @@ def sevenzip_warning_text(kind, message):
             "The archive was cut off at the end, "
             "but every file was extracted completely."
         )
+    if kind == "verified":
+        return f"7-Zip reported: {message}. Every file was extracted completely."
     if kind == "checksum":
         return (
             "A checksum in the archive did not match, but every file was "
@@ -248,6 +252,239 @@ def _last_message_line(message):
         return "the file is damaged or is not a supported archive"
 
     return lines[-1].removeprefix("ERROR: ").strip()
+
+
+_ZIP_LOCAL = b"PK\x03\x04"
+_ZIP_CENTRAL = b"PK\x01\x02"
+_ZIP_END = b"PK\x05\x06"
+_ZIP_DESCRIPTOR = b"PK\x07\x08"
+_ZIP_CHUNK = 64 * 1024
+
+
+def _zip_entry_data(archive, start, method, csize, usize, crc):
+    archive.seek(start)
+
+    if method == 0:
+        digest = 0
+        remaining = csize
+
+        while remaining:
+            chunk = archive.read(min(_ZIP_CHUNK, remaining))
+            if not chunk:
+                return "cut", 0
+            digest = zlib.crc32(chunk, digest)
+            remaining -= len(chunk)
+
+        return ("ok" if digest == crc and csize == usize else "bad"), csize
+
+    decompressor = zlib.decompressobj(-15)
+    digest = 0
+    produced = 0
+    remaining = csize
+
+    while remaining:
+        chunk = archive.read(min(_ZIP_CHUNK, remaining))
+        if not chunk:
+            return "cut", 0
+        remaining -= len(chunk)
+        try:
+            output = decompressor.decompress(chunk)
+        except zlib.error:
+            return "bad", 0
+        digest = zlib.crc32(output, digest)
+        produced += len(output)
+
+    try:
+        output = decompressor.flush()
+    except zlib.error:
+        return "bad", 0
+
+    digest = zlib.crc32(output, digest)
+    produced += len(output)
+
+    if not decompressor.eof:
+        return "cut", 0
+
+    return ("ok" if digest == crc and produced == usize else "bad"), produced
+
+
+def _zip_streamed_deflate(archive, start):
+    archive.seek(start)
+    decompressor = zlib.decompressobj(-15)
+    digest = 0
+    produced = 0
+    consumed = 0
+
+    while not decompressor.eof:
+        chunk = archive.read(_ZIP_CHUNK)
+        if not chunk:
+            return "cut", 0
+        consumed += len(chunk)
+        try:
+            output = decompressor.decompress(chunk)
+        except zlib.error:
+            return "bad", 0
+        digest = zlib.crc32(output, digest)
+        produced += len(output)
+
+    consumed -= len(decompressor.unused_data)
+    archive.seek(start + consumed)
+    head = archive.read(4)
+    body = archive.read(12) if head == _ZIP_DESCRIPTOR else head + archive.read(8)
+
+    if len(body) < 12:
+        return "cut", 0
+
+    crc, csize, usize = struct.unpack("<III", body)
+
+    if csize == 0xFFFFFFFF or usize == 0xFFFFFFFF:
+        return None, 0
+
+    if digest != crc or produced != usize:
+        return "bad", 0
+
+    return "ok", start + consumed + (16 if head == _ZIP_DESCRIPTOR else 12)
+
+
+def _zip_verdict(zip_path, output_dir):
+    try:
+        total = Path(zip_path).stat().st_size
+        with open(zip_path, "rb") as archive:
+            return _zip_scan(archive, total, Path(output_dir).resolve())
+    except OSError:
+        return None
+
+
+def _zip_scan(archive, total, output_root):
+    offset = 0
+
+    while offset < total:
+        archive.seek(offset)
+        signature = archive.read(4)
+
+        if signature in (_ZIP_CENTRAL, _ZIP_END):
+            return "ok", None
+
+        if signature != _ZIP_LOCAL:
+            if offset == 0:
+                return None
+            if signature and (
+                _ZIP_CENTRAL.startswith(signature) or _ZIP_END.startswith(signature)
+            ):
+                return "ok", None
+            return (
+                "damaged",
+                "The archive is damaged: its file list could not be read.",
+            )
+
+        header = signature + archive.read(26)
+
+        if len(header) < 30:
+            return "damaged", "The archive is damaged: a file header is cut off."
+
+        try:
+            (
+                _signature,
+                _version,
+                flags,
+                method,
+                _mtime,
+                _mdate,
+                crc,
+                csize,
+                usize,
+                name_length,
+                extra_length,
+            ) = struct.unpack("<4sHHHHHIIIHH", header)
+        except struct.error:
+            return None
+
+        if flags & 0x01 or method not in (0, 8):
+            return None
+
+        if csize == 0xFFFFFFFF or usize == 0xFFFFFFFF:
+            return None
+
+        name_bytes = archive.read(name_length)
+        extra = archive.read(extra_length)
+
+        if len(name_bytes) != name_length or len(extra) != extra_length:
+            return "damaged", "The archive is damaged: a file header is cut off."
+
+        try:
+            name = name_bytes.decode("utf-8" if flags & 0x800 else "cp437")
+        except UnicodeDecodeError:
+            return None
+
+        data_start = offset + 30 + name_length + extra_length
+
+        if flags & 0x08:
+            if method != 8 or csize or usize or crc:
+                return None
+
+            state, next_offset = _zip_streamed_deflate(archive, data_start)
+
+            if state is None:
+                return None
+            if state == "cut":
+                return "damaged", f'The archive is damaged: "{name}" is cut off.'
+            if state == "bad":
+                return (
+                    "damaged",
+                    f'The archive is damaged: "{name}" did not match its checksum.',
+                )
+        else:
+            if data_start + csize > total:
+                return "damaged", f'The archive is damaged: "{name}" is cut off.'
+
+            state, _produced = _zip_entry_data(
+                archive, data_start, method, csize, usize, crc
+            )
+
+            if state == "cut":
+                return "damaged", f'The archive is damaged: "{name}" is cut off.'
+            if state == "bad":
+                return (
+                    "damaged",
+                    f'The archive is damaged: "{name}" did not match its checksum.',
+                )
+
+            next_offset = data_start + csize
+
+        if usize and not name.endswith("/"):
+            try:
+                extracted = (Path(output_root) / name).resolve()
+                inside = extracted.is_relative_to(output_root)
+            except OSError:
+                return None
+
+            if not inside:
+                return None
+
+            try:
+                complete = extracted.is_file() and extracted.stat().st_size == usize
+            except OSError:
+                complete = False
+
+            if not complete:
+                return (
+                    "damaged",
+                    f'The archive is damaged: "{name}" was not extracted completely.',
+                )
+
+        offset = next_offset
+
+    return "ok", None
+
+
+def _zip_warning_kind(messages):
+    lowered = messages.lower()
+
+    if "crc" in lowered:
+        return "checksum"
+    if "unexpected end" in lowered or "end of archive" in lowered:
+        return "truncated"
+    return "verified"
 
 
 def run_sevenzip_extraction(seven_zip_path, archive_path, output_dir):
@@ -279,10 +516,31 @@ def run_sevenzip_extraction(seven_zip_path, archive_path, output_dir):
             return False, None, returncode, _tar_failure_reason("tar")
 
         extracted = any(output_dir.iterdir())
+    elif archive_path.name.lower().endswith(".zip"):
+        zip_result = _zip_verdict(archive_path, output_dir)
+
+        if zip_result is None:
+            if _is_fatal(returncode, message):
+                return (
+                    False,
+                    None,
+                    returncode,
+                    f"7-Zip could not extract it. Details: {_last_message_line(message)}",
+                )
+
+            extracted = any(output_dir.iterdir())
+        else:
+            state, reason = zip_result
+
+            if state == "damaged":
+                return False, None, returncode, reason
+
+            if not any(codes):
+                return True, None, 0, messages
+
+            kind = _zip_warning_kind(messages)
+            return True, kind, next(code for code in codes if code), messages
     else:
-        # shortcut: a zip cut only in its central directory keeps every file
-        # complete but still fails here; add local-header verification if that
-        # shows up in reports.
         if _is_fatal(returncode, message):
             return (
                 False,
