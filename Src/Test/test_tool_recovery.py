@@ -19,6 +19,7 @@ sys.path.insert(0, str(CORE_DIR))
 import get_executable
 
 FAKE_EXE = b"MZ fake executable bytes"
+FASTMAD_NAME = get_executable._executables_for(platform.system())["fastgmad"]
 
 
 class ToolRecoveryTests(unittest.TestCase):
@@ -226,7 +227,7 @@ class ToolRecoveryTests(unittest.TestCase):
         self.assertEqual(len(calls), 1)
 
     def test_recover_missing_tools_installs_and_reports(self):
-        archive = self._make_zip({"fastgmad.exe": FAKE_EXE})
+        archive = self._make_zip({FASTMAD_NAME: FAKE_EXE})
 
         original_fetch = get_executable._fetch_release_asset
         original_download = get_executable._download_verified
@@ -254,12 +255,50 @@ class ToolRecoveryTests(unittest.TestCase):
             get_executable._download_verified = original_download
             get_executable._startup_failure = original_smoke
 
-        self.assertEqual(recovered, {"fastgmad": str(self.tmp / "fastgmad.exe")})
-        self.assertTrue((self.tmp / "fastgmad.exe").exists())
+        self.assertEqual(recovered, {"fastgmad": str(self.tmp / FASTMAD_NAME)})
+        self.assertTrue((self.tmp / FASTMAD_NAME).exists())
         self.assertFalse((self.tmp / ".fastgmad-download").exists())
 
+    def test_recover_from_linux_layout_tar_gz(self):
+        archive = self._make_tar_gz(
+            {
+                FASTMAD_NAME: FAKE_EXE,
+                "LICENSE-MIT": b"mit",
+                "LICENSE-APACHE": b"apache",
+            }
+        )
+
+        original_fetch = get_executable._fetch_release_asset
+        original_download = get_executable._download_verified
+        original_smoke = get_executable._startup_failure
+
+        get_executable._fetch_release_asset = lambda repo, keyword: (
+            "https://example/FastGmad-Linux-x86-64-v3.tar.gz",
+            "sha256",
+            "0" * 64,
+            100,
+        )
+
+        def fake_download(
+            url, algo, expected_hash, expected_size, temp_path, progress_factory=None
+        ):
+            shutil.copyfile(archive, temp_path)
+            return True
+
+        get_executable._download_verified = fake_download
+        get_executable._startup_failure = lambda exe: None
+        try:
+            recovered = get_executable._recover_missing_tools(["fastgmad"], self.tmp)
+        finally:
+            get_executable._fetch_release_asset = original_fetch
+            get_executable._download_verified = original_download
+            get_executable._startup_failure = original_smoke
+
+        self.assertEqual(recovered, {"fastgmad": str(self.tmp / FASTMAD_NAME)})
+        self.assertEqual((self.tmp / FASTMAD_NAME).read_bytes(), FAKE_EXE)
+
     def test_recover_rolls_back_when_smoke_test_fails(self):
-        archive = self._make_zip({"fastgmad.exe": FAKE_EXE})
+        archive = self._make_zip({FASTMAD_NAME: FAKE_EXE})
 
         original_fetch = get_executable._fetch_release_asset
         original_download = get_executable._download_verified
@@ -285,7 +324,7 @@ class ToolRecoveryTests(unittest.TestCase):
             get_executable._startup_failure = original_smoke
 
         self.assertEqual(recovered, {})
-        self.assertFalse((self.tmp / "fastgmad.exe").exists())
+        self.assertFalse((self.tmp / FASTMAD_NAME).exists())
 
     def test_recover_falls_back_when_download_fails(self):
         original_fetch = get_executable._fetch_release_asset
@@ -311,7 +350,7 @@ class ToolRecoveryTests(unittest.TestCase):
         self.assertEqual(recovered, {})
 
     def test_recover_creates_missing_bin_dir(self):
-        archive = self._make_zip({"fastgmad.exe": FAKE_EXE})
+        archive = self._make_zip({FASTMAD_NAME: FAKE_EXE})
         bin_dir = self.tmp / "deep" / "Bin" / platform.system()
 
         original_fetch = get_executable._fetch_release_asset
@@ -340,7 +379,7 @@ class ToolRecoveryTests(unittest.TestCase):
             get_executable._download_verified = original_download
             get_executable._startup_failure = original_smoke
 
-        self.assertEqual(recovered, {"fastgmad": str(bin_dir / "fastgmad.exe")})
+        self.assertEqual(recovered, {"fastgmad": str(bin_dir / FASTMAD_NAME)})
 
     def test_fetch_release_asset_rejects_non_json_response(self):
         original_open = get_executable._open_url
