@@ -14,7 +14,7 @@
 | Operating System | Supported Versions                                 | Architecture | Tested |
 |------------------|----------------------------------------------------|--------------|--------|
 | Windows          | 11, 10 (1809 or higher)                            | 64-Bit       |   ✅   |
-| GNU/Linux        | Debian 13, Ubuntu 22.04, Fedora 44, Arch Linux     | 64-Bit       |   ✅   |
+| GNU/Linux        | Debian 13, Ubuntu 24.04, Fedora 45, Arch Linux     | 64-Bit       |   ✅   |
 | macOS            | 14.4 (Ventura) and higher                          | ARM64        |   ❌   |
 
 # Getting the Source Code
