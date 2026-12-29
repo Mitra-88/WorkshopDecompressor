@@ -6,7 +6,7 @@ from unittest import mock
 
 from workshop_decompressor import utils
 
-BUNDLED_FILE = "PyInstaller 1.2.3\nRich 4.5.6\n7-Zip 26.04\n"
+BUNDLED_FILE = "PyInstaller 1.2.3\nRich 4.5.6\n7-Zip 26.04\nFastgmad 0.8.0\n"
 
 
 class ToolVersionsTests(unittest.TestCase):
@@ -19,7 +19,7 @@ class ToolVersionsTests(unittest.TestCase):
             ):
                 self.assertEqual(
                     utils._tool_versions(),
-                    "PyInstaller 1.2.3, Rich 4.5.6, 7-Zip 26.04",
+                    "PyInstaller 1.2.3, Rich 4.5.6, 7-Zip 26.04, Fastgmad 0.8.0",
                 )
 
     def test_frozen_build_without_bundled_file_falls_back(self):
@@ -43,6 +43,7 @@ class ToolVersionsTests(unittest.TestCase):
         versions = utils._tool_versions()
         self.assertIn("PyInstaller ", versions)
         self.assertIn("7-Zip N/A", versions)
+        self.assertIn("Fastgmad N/A", versions)
 
 
 if __name__ == "__main__":

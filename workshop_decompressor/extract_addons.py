@@ -1,5 +1,6 @@
 import json
 import logging
+import os
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import nullcontext
@@ -23,6 +24,7 @@ from .utils import (
     plural,
     record_failure,
     remove_empty_directories,
+    reset_cancel,
     run_sevenzip_extraction,
     sevenzip_warning_text,
     strict_enabled,
@@ -104,9 +106,10 @@ def add_extension_to_files_without_format(start_dir=".", failures=None):
         ]
 
         for filename in filenames:
+            lowered = filename.lower()
             if (
                 filename.startswith(".")
-                or "." in filename
+                or lowered.endswith((".gma", ".bin"))
                 or filename == "WorkshopDecompressor"
             ):
                 continue
@@ -115,7 +118,7 @@ def add_extension_to_files_without_format(start_dir=".", failures=None):
             if not src.is_file() or not _is_gma_file(src):
                 continue
 
-            target = src.with_suffix(".gma")
+            target = src.with_name(src.name + ".gma")
             if target.exists():
                 error = f"Could not rename {filename}: {target.name} already exists."
                 logger.error(error)
@@ -147,7 +150,9 @@ def _read_fastgmad_summary(stdout):
     except ValueError:
         return None
 
-    if not isinstance(summary, dict) or summary.get("v") != 1:
+    if not isinstance(summary, dict) or type(summary.get("v")) is not int:
+        return None
+    if summary.get("v") != 1:
         return None
 
     if not all(
@@ -202,18 +207,18 @@ def _strict_supported(fastgmad_path):
 
 
 def _fastgmad_reason(stderr, returncode):
-    lines = [line.strip() for line in stderr.splitlines() if line.strip()]
+    lines = [line for line in stderr.splitlines() if line.strip()]
     if not lines:
         return f"it exited with code {returncode}"
 
     first = next((line for line in lines if line.startswith("E")), None)
     if first is None:
-        first = next((line for line in lines if line.startswith("W")), lines[0])
+        first = next((line for line in lines if line.startswith("W")), lines[0].strip())
 
     if len(first) > 1 and first[0] in ("E", "W"):
         first = first[1:]
 
-    return first
+    return first.strip()
 
 
 def extract_bin_file(bin_file, seven_zip_path):
@@ -269,13 +274,36 @@ def extract_bin_file(bin_file, seven_zip_path):
         )
 
 
+def _prepare_writable_folder(folder):
+    try:
+        folder.mkdir(exist_ok=True)
+        probe = folder / f".write-test-{os.getpid()}-{threading.get_ident()}"
+        try:
+            probe.touch()
+        finally:
+            probe.unlink(missing_ok=True)
+    except OSError as exc:
+        raise RuntimeError(
+            f"Cannot write to the current folder ({exc}). "
+            "Move this program to a folder you can write to and run it again."
+        ) from exc
+
+
 def extract_gma_file(gma_file, fastgmad_path):
     gma_file = Path(gma_file)
     addon_dir = None
 
     try:
         addon_dir = unique_name(Path("Extracted-Addons") / "Addon")
-        addon_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            addon_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            return _outcome(
+                gma_file,
+                False,
+                error=f"Could not create output folder ({exc}). Check that the folder is writable.",
+                partial=addon_dir,
+            )
 
         command = [fastgmad_path, "extract"]
 
@@ -460,6 +488,7 @@ def run_addon_extraction(exec_paths, progress_factory=None):
         raise RuntimeError("Missing required tool paths: " + ", ".join(missing_tools))
 
     start_time = time()
+    reset_cancel()
     capacity = available_cpus()
     budget = cpu_budget(capacity)
     logger.debug(
@@ -468,13 +497,8 @@ def run_addon_extraction(exec_paths, progress_factory=None):
     preserved_dirs = existing_empty_directories(".")
 
     logger.info("[1/6] Preparing output folder...")
-    try:
-        Path("Extracted-Addons").mkdir(exist_ok=True)
-    except OSError as exc:
-        raise RuntimeError(
-            f"Cannot write to the current folder ({exc}). "
-            "Move this program to a folder you can write to and run it again."
-        ) from exc
+    _prepare_writable_folder(Path("Leftover"))
+    _prepare_writable_folder(Path("Extracted-Addons"))
 
     logger.info("[2/6] Scanning for .bin files...")
     bin_files = find_files_with_extension(".bin")
@@ -574,6 +598,14 @@ def run_addon_extraction(exec_paths, progress_factory=None):
     moved_count = move_files_to_leftover(
         succeeded, Path("Leftover"), failures=move_failures
     )
+    move_failed_files = {outcome["file"] for outcome in move_failures}
+    warnings = [entry for entry in warnings if entry["file"] not in move_failed_files]
+    warned_files = {entry["file"] for entry in warnings}
+    clean_succeeded = [
+        file
+        for file in succeeded
+        if file not in move_failed_files and file not in warned_files
+    ]
     failures = extraction_failures + rename_failures + move_failures
     cleaned_count = remove_empty_directories(".", preserve=preserved_dirs)
 
@@ -594,10 +626,7 @@ def run_addon_extraction(exec_paths, progress_factory=None):
         "renamed": renamed_count,
         "moved": moved_count,
         "directories_cleaned": cleaned_count,
-        "succeeded": bin_processed
-        + gma_processed
-        - len(warnings)
-        - len(extraction_failures),
+        "succeeded": len(clean_succeeded),
         "warned": len(warnings),
         "failed": len(failures),
         "warnings": warnings,

@@ -35,6 +35,7 @@ _unique_name_lock = threading.Lock()
 _reserved_paths = set()
 _active_processes = set()
 _active_processes_lock = threading.Lock()
+_cancel_event = threading.Event()
 
 
 def strict_enabled():
@@ -83,6 +84,8 @@ def run_tracked(
         stdout = PIPE
         stderr = PIPE
 
+    if _cancel_event.is_set():
+        raise OSError("Operation cancelled")
     process = Popen(
         command,
         stdin=stdin,
@@ -94,9 +97,12 @@ def run_tracked(
     )
     with _active_processes_lock:
         _active_processes.add(process)
+        cancelled = _cancel_event.is_set()
 
     try:
         try:
+            if cancelled:
+                raise OSError("Operation cancelled")
             out, err = process.communicate(timeout=timeout)
         except TimeoutExpired:
             process.kill()
@@ -123,8 +129,13 @@ def run_tracked(
     return completed
 
 
+def reset_cancel():
+    _cancel_event.clear()
+
+
 def cancel_running_processes():
     with _active_processes_lock:
+        _cancel_event.set()
         processes = list(_active_processes)
     for process in processes:
         if process.poll() is None:
@@ -183,7 +194,7 @@ def _tool_versions():
     return (
         f"PyInstaller {_package_version('pyinstaller')}, "
         f"Rich {_package_version('rich')}, "
-        "7-Zip N/A"
+        "7-Zip N/A, Fastgmad N/A"
     )
 
 
@@ -490,6 +501,14 @@ def _tar_link_is_safe(output_root, base, target):
         return False
 
 
+def _tar_has_members(tar_path):
+    try:
+        with tarfile.open(tar_path, "r:") as archive:
+            return archive.next() is not None
+    except OSError, tarfile.TarError, EOFError, ValueError:
+        return True
+
+
 def _tar_is_complete(tar_path, output_dir):
     output_root = Path(output_dir).resolve()
     members = []
@@ -503,6 +522,8 @@ def _tar_is_complete(tar_path, output_dir):
     if not _tar_has_end_marker(tar_path, end_offset):
         return False
 
+    resolved = []
+    last_occurrence = {}
     for member in members:
         if not member.name:
             return False
@@ -512,21 +533,30 @@ def _tar_is_complete(tar_path, output_dir):
             return False
         if not extracted.is_relative_to(output_root):
             return False
+        resolved.append(extracted)
+        last_occurrence[extracted] = member
 
-        if member.isfile():
+    for member, extracted in zip(members, resolved):
+        if member.isfile() and last_occurrence[extracted] is member:
             try:
                 if not extracted.is_file() or extracted.stat().st_size != member.size:
                     return False
             except OSError:
                 return False
-        elif (
-            member.issym()
-            and not _tar_link_is_safe(output_root, extracted.parent, member.linkname)
-        ) or (
-            member.islnk()
-            and not _tar_link_is_safe(output_root, output_root, member.linkname)
-        ):
-            return False
+        elif member.issym():
+            if not _tar_link_is_safe(output_root, extracted.parent, member.linkname):
+                return False
+        elif member.islnk():
+            if not _tar_link_is_safe(output_root, output_root, member.linkname):
+                return False
+            try:
+                target = (output_root / member.linkname).resolve()
+                if not target.is_relative_to(output_root):
+                    return False
+                if not target.exists() or not extracted.exists():
+                    return False
+            except OSError:
+                return False
 
     return True
 
@@ -697,26 +727,58 @@ def _zip_verdict(zip_path, output_dir):
 
 
 def _zip_scan(archive, total, output_root):
+    if total == 0:
+        return "damaged", "The archive is damaged: its file list could not be read."
     offset = 0
+    outputs = {}
+
+    def _finish():
+        for extracted, (name, usize) in outputs.items():
+            try:
+                complete = extracted.is_file() and extracted.stat().st_size == usize
+            except OSError:
+                complete = False
+            if not complete:
+                return (
+                    "damaged",
+                    f'The archive is damaged: "{name}" was not extracted completely.',
+                )
+        return "ok", None
 
     while offset < total:
         archive.seek(offset)
         signature = archive.read(4)
 
-        if signature in (_ZIP_CENTRAL, _ZIP_END):
-            return "ok", None
+        if signature == _ZIP_CENTRAL:
+            if total - offset < 46:
+                return (
+                    "damaged",
+                    "The archive is damaged: its file list could not be read.",
+                )
+            return _finish()
+
+        if signature == _ZIP_END:
+            if total - offset < 22:
+                return (
+                    "damaged",
+                    "The archive is damaged: its file list could not be read.",
+                )
+            return _finish()
 
         if signature != _ZIP_LOCAL:
+            if not signature:
+                return (
+                    "damaged",
+                    "The archive is damaged: its file list could not be read.",
+                )
             if offset == 0:
                 return None
-            if signature and (
-                _ZIP_CENTRAL.startswith(signature) or _ZIP_END.startswith(signature)
-            ):
-                return "ok", None
-            return (
-                "damaged",
-                "The archive is damaged: its file list could not be read.",
-            )
+            if _ZIP_CENTRAL.startswith(signature) or _ZIP_END.startswith(signature):
+                return (
+                    "damaged",
+                    "The archive is damaged: its file list could not be read.",
+                )
+            return None
 
         header = signature + archive.read(26)
 
@@ -792,7 +854,7 @@ def _zip_scan(archive, total, output_root):
 
             next_offset = data_start + csize
 
-        if usize and not name.endswith("/"):
+        if not name.endswith("/"):
             try:
                 extracted = (Path(output_root) / name).resolve()
                 inside = extracted.is_relative_to(output_root)
@@ -802,20 +864,13 @@ def _zip_scan(archive, total, output_root):
             if not inside:
                 return None
 
-            try:
-                complete = extracted.is_file() and extracted.stat().st_size == usize
-            except OSError:
-                complete = False
-
-            if not complete:
-                return (
-                    "damaged",
-                    f'The archive is damaged: "{name}" was not extracted completely.',
-                )
+            outputs[extracted] = (name, usize)
 
         offset = next_offset
 
-    return "ok", None
+    if offset == 0:
+        return "damaged", "The archive is damaged: its file list could not be read."
+    return _finish()
 
 
 def _zip_warning_kind(messages):
@@ -861,14 +916,17 @@ def run_sevenzip_extraction(seven_zip_path, archive_path, output_dir, threads=1)
             )
 
         extracted = any(entry != inner_tar for entry in output_dir.iterdir())
+        empty_tar = not _tar_has_members(inner_tar)
 
-        if extracted:
+        if extracted or empty_tar:
             inner_tar.unlink()
+        if empty_tar:
+            extracted = True
     elif archive_path.name.lower().endswith(".tar"):
         if not _tar_is_complete(archive_path, output_dir):
             return False, None, returncode, _tar_failure_reason("tar")
 
-        extracted = any(output_dir.iterdir())
+        extracted = any(output_dir.iterdir()) or not _tar_has_members(archive_path)
     elif archive_path.name.lower().endswith(".zip"):
         zip_result = _zip_verdict(archive_path, output_dir)
 
@@ -1005,14 +1063,40 @@ def get_system_info() -> str:
     return join_parts(system, platform.release(), arch)
 
 
+_UNIQUE_NAME_SUFFIXES = (
+    ".tar.gz",
+    ".tar.xz",
+    ".tar.bz2",
+    ".zip",
+    ".rar",
+    ".7z",
+    ".tar",
+    ".xz",
+    ".bz2",
+    ".gma",
+    ".bin",
+)
+
+
+def _unique_name_candidate(path, counter):
+    if counter == 0:
+        return path
+    name = path.name
+    lowered = name.lower()
+    for suffix in _UNIQUE_NAME_SUFFIXES:
+        if lowered.endswith(suffix):
+            stem = name[: -len(suffix)]
+            extension = name[-len(suffix) :]
+            return path.with_name(f"{stem}-{counter}{extension}")
+    return path.with_name(f"{name}-{counter}")
+
+
 def unique_name(file_path):
     with _unique_name_lock:
         p = Path(file_path)
         counter = 0
         while True:
-            candidate = (
-                p if counter == 0 else p.with_name(f"{p.stem}-{counter}{p.suffix}")
-            )
+            candidate = _unique_name_candidate(p, counter)
             cand_key = _path_key(candidate)
 
             if not candidate.exists() and cand_key not in _reserved_paths:
@@ -1051,7 +1135,14 @@ def record_failure(source, partial, reason):
         except OSError:
             empty = False
 
-        if not path.exists() or empty:
+        if not path.exists():
+            continue
+
+        if empty:
+            try:
+                path.rmdir()
+            except OSError:
+                pass
             continue
 
         try:

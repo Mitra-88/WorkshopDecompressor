@@ -6,6 +6,11 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 SEVEN_ZIP_NAME = {"Windows": "7zz.exe", "Linux": "7zz", "Darwin": "7zz"}
+FASTGMAD_NAME = {
+    "Windows": "fastgmad.exe",
+    "Linux": "fastgmad",
+    "Darwin": "fastgmad",
+}
 
 
 def seven_zip_banner():
@@ -19,11 +24,33 @@ def seven_zip_banner():
     return f"7-Zip {match.group(0) if match else 'N/A'}"
 
 
+def fastgmad_banner():
+    system = platform.system()
+    binary = ROOT / "resources" / "bin" / system / FASTGMAD_NAME[system]
+    try:
+        result = subprocess.run(
+            [str(binary), "--version"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=10,
+        )
+    except OSError, subprocess.SubprocessError:
+        return "Fastgmad N/A"
+    first_line = next(
+        (line.strip() for line in result.stdout.splitlines() if line.strip()), ""
+    )
+    if result.returncode != 0 or not first_line.lower().startswith("fastgmad "):
+        return "Fastgmad N/A"
+    return first_line
+
+
 def main():
     versions = (
         f"PyInstaller {importlib.metadata.version('pyinstaller')}",
         f"Rich {importlib.metadata.version('rich')}",
         seven_zip_banner(),
+        fastgmad_banner(),
     )
     text = "\n".join(versions) + "\n"
     (ROOT / "build_tools.txt").write_text(text, encoding="utf-8", newline="")

@@ -37,7 +37,7 @@ _DOWNLOAD_TIMEOUT = 60
 _DOWNLOAD_RETRIES = 3
 _RETRY_DELAY = 2
 _CHUNK_SIZE = 64 * 1024
-_SMOKE_TEST_TIMEOUT = 10
+_SMOKE_TEST_TIMEOUT = 20
 
 
 def _get_base_dir() -> Path:
@@ -368,6 +368,23 @@ def _startup_failure(exe_path, tool_name=None):
     return "it produced no output"
 
 
+_CPU_FAILURE_PREFIX = "it stopped right away with exit code "
+
+
+def _is_cpu_failure_reason(reason):
+    if not reason or not reason.startswith(_CPU_FAILURE_PREFIX):
+        return False
+    try:
+        code = int(reason[len(_CPU_FAILURE_PREFIX) :])
+    except ValueError:
+        return False
+    return code < 0 or (code & 0xFFFFFFFF) >= 0xC0000000
+
+
+def _is_transient_startup_failure(reason):
+    return reason in ("it did not finish starting up", "it could not be started")
+
+
 def _recover_missing_tools(missing, bin_dir, progress_factory=None):
     system = platform.system()
     system_keyword = _OS_KEYWORDS.get(system)
@@ -438,13 +455,30 @@ def _recover_missing_tools(missing, bin_dir, progress_factory=None):
             pass
 
         logger.info("Checking that %s runs on this CPU...", filename)
+        failure = _startup_failure(tool_path, name)
 
-        if _startup_failure(tool_path, name):
-            logger.warning(
-                "%s was downloaded but would not run on this CPU and was removed. "
-                "It may need a newer processor (AVX2). Use the manual path option instead.",
-                filename,
-            )
+        if failure:
+            if _is_transient_startup_failure(failure):
+                logger.warning(
+                    "%s was downloaded but the startup check did not complete (%s). "
+                    "The file was kept for the next run.",
+                    filename,
+                    failure,
+                )
+                continue
+            if _is_cpu_failure_reason(failure):
+                logger.warning(
+                    "%s was downloaded but would not run on this CPU and was removed. "
+                    "It may need a newer processor (AVX2). Use the manual path option instead.",
+                    filename,
+                )
+            else:
+                logger.warning(
+                    "%s was downloaded but failed its startup check (%s) and was removed. "
+                    "Use the manual path option instead.",
+                    filename,
+                    failure,
+                )
             _unlink_quiet(tool_path)
             continue
 
@@ -570,7 +604,47 @@ def ensure_executable_paths():
     unusable = _unusable_on_this_cpu(found)
 
     if unusable:
-        ui.render_cpu_requirement_panel(unusable)
+        system = platform.system()
+        bundled_dir = _bundled_bin_dir(system)
+        filenames = _executables_for(system)
+        fallbacks = {}
+        if bundled_dir is not None:
+            for name, reason in list(unusable.items()):
+                filename = filenames.get(name)
+                if filename is None:
+                    continue
+                bundled_path = bundled_dir / filename
+                if not bundled_path.is_file():
+                    continue
+                current_path = found.get(name)
+                if (
+                    current_path is not None
+                    and Path(current_path).resolve() == bundled_path.resolve()
+                ):
+                    continue
+                if _startup_failure(bundled_path, name) is None:
+                    fallbacks[name] = str(bundled_path)
+        if fallbacks:
+            prepare_executables(fallbacks)
+            found.update(fallbacks)
+            for name in fallbacks:
+                unusable.pop(name, None)
+
+    if unusable:
+        cpu_issues = {
+            name: reason
+            for name, reason in unusable.items()
+            if _is_cpu_failure_reason(reason)
+        }
+        startup_issues = {
+            name: reason
+            for name, reason in unusable.items()
+            if not _is_cpu_failure_reason(reason)
+        }
+        if cpu_issues:
+            ui.render_cpu_requirement_panel(cpu_issues)
+        if startup_issues:
+            ui.render_tool_failure_panel(startup_issues)
         missing = missing + [name for name in unusable if name not in missing]
         found = {name: path for name, path in found.items() if name not in unusable}
 

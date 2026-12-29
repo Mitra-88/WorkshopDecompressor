@@ -587,11 +587,13 @@ class DiagnosticLoggingTests(unittest.TestCase):
 
 class RegressionConcurrencyTests(unittest.TestCase):
     def setUp(self):
+        utils.reset_cancel()
         self.tmp = Path(tempfile.mkdtemp(prefix="wd-concurrency-fix-"))
         self._old_cwd = os.getcwd()
         os.chdir(self.tmp)
 
     def tearDown(self):
+        utils.reset_cancel()
         os.chdir(self._old_cwd)
         shutil.rmtree(self.tmp, ignore_errors=True)
 
@@ -634,6 +636,13 @@ class RegressionConcurrencyTests(unittest.TestCase):
         self.assertFalse(thread.is_alive())
         self.assertEqual(len(results), 1)
         self.assertNotEqual(results[0].returncode, 0)
+
+    def test_run_tracked_does_not_spawn_after_cancellation(self):
+        utils.cancel_running_processes()
+        with mock.patch.object(utils, "Popen") as popen:
+            with self.assertRaises(OSError):
+                utils.run_tracked(["unused"], capture_output=True)
+            popen.assert_not_called()
 
     def test_process_parallel_interrupt_cancels_children(self):
         plan = utils.StagePlan([], [Path("a.gma")], 1)

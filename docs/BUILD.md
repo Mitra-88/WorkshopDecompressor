@@ -83,4 +83,4 @@ uv run python -m tests.test_gma_volume --generate-only
 - `third_party/7zip`, `third_party/fastgmad`, and `third_party/gmad` are Git submodules. Build or edit those tools in their own repositories, then update the parent submodule pointer.
 - The root `Cargo.toml` mirrors the fastgmad workspace for root-level Cargo commands and editor support. `third_party/fastgmad/Cargo.toml` remains the standalone workspace used by its CI; keep the profiles, `[workspace.package]` version, and both `Cargo.lock` files in sync.
 - The version string `3.0.0` must match in `workshop_decompressor/utils.py` (`APP_VERSION`), `version.txt`, and `pyproject.toml`.
-- `build_commit.txt` and `build_tools.txt` are generated at the repository root, ignored by Git, and bundled into the executable.
+- `build_commit.txt` and `build_tools.txt` are generated at the repository root, ignored by Git, and bundled into the executable. `build_tools.txt` records PyInstaller, Rich, 7-Zip `name version`, and Fastgmad `--version` when the bundled binary supports it.

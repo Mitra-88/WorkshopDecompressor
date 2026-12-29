@@ -1,5 +1,6 @@
 import logging
 import platform
+import shlex
 import sys
 from contextlib import contextmanager
 from datetime import datetime
@@ -420,6 +421,32 @@ def render_cpu_requirement_panel(reasons):
     )
 
 
+def render_tool_failure_panel(reasons):
+    text = Text()
+    text.append("These tools were found, but they could not start.\n\n")
+    for name, reason in reasons.items():
+        line = Text()
+        line.append(f"  {name}: ", style="table.label")
+        line.append(reason, style="table.value")
+        text.append_text(line)
+        text.append("\n")
+    text.append(
+        "\nCheck that each file is a working executable and that it is not blocked "
+        "or still being scanned.\n"
+    )
+    text.append(
+        "In the next step you can point the tool at another build.", style="muted"
+    )
+    console.print(
+        Panel(
+            text,
+            title=_panel_title("TOOL STARTUP FAILED", style="warning"),
+            border_style="warning",
+            expand=False,
+        )
+    )
+
+
 def render_directory_status(bin_dir):
     display = bin_dir.as_posix()
 
@@ -443,11 +470,29 @@ def render_directory_status(bin_dir):
         render_message(f"The folder '{display}/' is currently empty.", "muted")
 
 
+def _clean_prompt_path(raw_path):
+    raw = raw_path.strip()
+    if platform.system() != "Windows":
+        try:
+            parsed = shlex.split(raw)
+        except ValueError:
+            parsed = []
+        if len(parsed) == 1:
+            raw = parsed[0]
+        else:
+            raw = raw.strip('"').strip("'")
+    else:
+        raw = raw.strip('"').strip("'")
+    return raw.strip()
+
+
 def _invalid_path_message(clean_path):
     if not clean_path:
         return "Path cannot be empty."
 
     path_obj = Path(clean_path)
+    if not path_obj.is_absolute():
+        return "Path must be absolute. Enter the full path to the executable."
 
     if not path_obj.exists():
         return f"Nothing exists at '{clean_path}'. Check for typos and try again."
@@ -470,7 +515,7 @@ def prompt_absolute_paths(missing_names, validator=None):
                 console.print(Text(name, style="info"))
 
                 raw_path = Prompt.ask(Text("Enter absolute path", style="prompt"))
-                clean_path = raw_path.strip().strip('"').strip("'")
+                clean_path = _clean_prompt_path(raw_path)
                 error = _invalid_path_message(clean_path)
                 if error is None and validator is not None:
                     error = validator(name, clean_path)
@@ -540,7 +585,12 @@ def download_progress(description, total_bytes):
 
 
 def render_addon_summary(summary):
-    if not summary.get("bin_found", 0) and not summary.get("gma_found", 0):
+    if (
+        not summary.get("bin_found", 0)
+        and not summary.get("gma_found", 0)
+        and not summary.get("warnings")
+        and not summary.get("failures")
+    ):
         console.print(
             Panel(
                 Text("No .bin or .gma files found.", style="muted"),

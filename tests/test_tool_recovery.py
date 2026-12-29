@@ -327,6 +327,37 @@ class ToolRecoveryTests(unittest.TestCase):
         self.assertEqual(recovered, {})
         self.assertFalse((self.tmp / FASTMAD_NAME).exists())
 
+    def test_recover_keeps_tool_after_startup_timeout(self):
+        archive = self._make_zip({FASTMAD_NAME: FAKE_EXE})
+
+        original_fetch = get_executable._fetch_release_asset
+        original_download = get_executable._download_verified
+        original_smoke = get_executable._startup_failure
+
+        get_executable._fetch_release_asset = lambda repo, keyword: (
+            "https://example/bundle.zip",
+            "sha256",
+            "0" * 64,
+            100,
+        )
+        get_executable._download_verified = (
+            lambda url, algo, expected_hash, expected_size, temp_path, progress_factory=None: (
+                shutil.copyfile(archive, temp_path) or True
+            )
+        )
+        get_executable._startup_failure = lambda exe, tool=None: (
+            "it did not finish starting up"
+        )
+        try:
+            recovered = get_executable._recover_missing_tools(["fastgmad"], self.tmp)
+        finally:
+            get_executable._fetch_release_asset = original_fetch
+            get_executable._download_verified = original_download
+            get_executable._startup_failure = original_smoke
+
+        self.assertEqual(recovered, {})
+        self.assertTrue((self.tmp / FASTMAD_NAME).exists())
+
     def test_recover_falls_back_when_download_fails(self):
         original_fetch = get_executable._fetch_release_asset
         original_download = get_executable._download_verified
@@ -620,6 +651,57 @@ class ToolResolutionTests(unittest.TestCase):
 
         self.assertEqual(found["fastgmad"], str(persistent / exe_name))
 
+    def test_stale_side_copy_falls_back_to_bundled_copy(self):
+        system = platform.system()
+        names = get_executable._executables_for(system)
+        base_dir = self.tmp / "app"
+        persistent = base_dir / "resources" / "bin" / system
+        persistent.mkdir(parents=True)
+        meipass = self.tmp / "meipass"
+        bundled = meipass / "resources" / "bin" / system
+        bundled.mkdir(parents=True)
+        for filename in names.values():
+            (persistent / filename).write_bytes(b"stale")
+            (bundled / filename).write_bytes(b"good")
+
+        original_base = get_executable._get_base_dir
+        get_executable._get_base_dir = lambda: base_dir
+
+        def startup_failure(path, tool=None):
+            if Path(path).is_relative_to(persistent):
+                return "it stopped right away with exit code -4"
+            return None
+
+        try:
+            with (
+                mock.patch.object(sys, "_MEIPASS", str(meipass), create=True),
+                mock.patch.object(
+                    get_executable, "_startup_failure", side_effect=startup_failure
+                ),
+                mock.patch.object(get_executable, "prepare_executables"),
+                mock.patch.object(get_executable.ui, "render_rule"),
+                mock.patch.object(get_executable.ui, "render_tool_status"),
+                mock.patch.object(get_executable.ui, "render_spacer"),
+                mock.patch.object(get_executable.ui, "render_message"),
+                mock.patch.object(
+                    get_executable.ui, "render_cpu_requirement_panel"
+                ) as panel,
+                mock.patch.object(
+                    get_executable.ui, "render_tool_failure_panel", create=True
+                ),
+                mock.patch.object(get_executable.ui, "prompt_absolute_paths") as prompt,
+            ):
+                found = get_executable.ensure_executable_paths()
+        finally:
+            get_executable._get_base_dir = original_base
+
+        self.assertEqual(
+            found,
+            {name: str(bundled / filename) for name, filename in names.items()},
+        )
+        panel.assert_not_called()
+        prompt.assert_not_called()
+
     def test_bundled_dir_is_none_without_meipass(self):
         if hasattr(sys, "_MEIPASS"):
             self.skipTest("running inside a PyInstaller bundle")
@@ -692,11 +774,19 @@ class StartupCheckTests(unittest.TestCase):
             )
 
     def test_timeout_reports_its_own_reason(self):
-        with mock.patch.object(get_executable, "run", side_effect=SubprocessError):
+        seen = {}
+
+        def fail(command, **kwargs):
+            seen.update(kwargs)
+            raise SubprocessError
+
+        with mock.patch.object(get_executable, "run", side_effect=fail):
             self.assertEqual(
                 get_executable._startup_failure("7zz"),
                 "it did not finish starting up",
             )
+
+        self.assertGreaterEqual(seen["timeout"], 15)
 
 
 class ToolSetupTests(unittest.TestCase):
@@ -724,6 +814,9 @@ class ToolSetupTests(unittest.TestCase):
                 get_executable.ui, "render_cpu_requirement_panel"
             ) as self.panel,
             mock.patch.object(
+                get_executable.ui, "render_tool_failure_panel", create=True
+            ) as self.failure_panel,
+            mock.patch.object(
                 get_executable.ui,
                 "prompt_absolute_paths",
                 return_value={"7z": "mine/7zz"},
@@ -743,6 +836,15 @@ class ToolSetupTests(unittest.TestCase):
         found = self._run_setup(reason)
 
         self.panel.assert_called_once_with({"7z": reason})
+        self.prompt.assert_called_once_with(["7z"], validator=mock.ANY)
+        self.assertEqual(found, {"7z": "mine/7zz"})
+
+    def test_timeout_failure_uses_tool_failure_panel_not_cpu_panel(self):
+        reason = "it did not finish starting up"
+        found = self._run_setup(reason)
+
+        self.panel.assert_not_called()
+        self.failure_panel.assert_called_once_with({"7z": reason})
         self.prompt.assert_called_once_with(["7z"], validator=mock.ANY)
         self.assertEqual(found, {"7z": "mine/7zz"})
 

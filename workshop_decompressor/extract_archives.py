@@ -8,6 +8,7 @@ from time import time
 from . import ui
 from .get_executable import ensure_executable_paths
 from .utils import (
+    _path_key,
     archive_thread_cap,
     available_cpus,
     cancel_running_processes,
@@ -20,6 +21,7 @@ from .utils import (
     plural,
     record_failure,
     remove_empty_directories,
+    reset_cancel,
     run_sevenzip_extraction,
     sevenzip_warning_text,
     strict_enabled,
@@ -93,7 +95,9 @@ def extract_archive(archive_path, leftover_dir, seven_zip_path, threads=1):
     try:
         extension = _get_archive_extension(archive_path.name)
         stem = archive_path.name[: -len(extension)] or "archive"
-        output_dir = unique_name(stem)
+        output_dir = unique_name(archive_path.parent / stem)
+        while is_excluded_directory(output_dir.name):
+            output_dir = unique_name(output_dir)
         output_dir.mkdir(parents=True, exist_ok=True)
 
         ok, kind, _returncode, message = run_sevenzip_extraction(
@@ -121,6 +125,7 @@ def extract_archive(archive_path, leftover_dir, seven_zip_path, threads=1):
             "success": True,
             "error": None,
             "warning": warning,
+            "output": output_dir,
         }
 
     except Exception as e:  # noqa: BLE001
@@ -148,6 +153,7 @@ def _process_parallel_archives(
     processed = 0
     failures = []
     warnings = []
+    outputs = []
     total = sum(len(batch) for batch in plan.batches) + len(plan.plain)
     runs = [
         (
@@ -195,10 +201,17 @@ def _process_parallel_archives(
                                 outcome.get("partial"),
                                 outcome.get("error") or "Unknown cause.",
                             )
-                        elif outcome.get("warning"):
-                            warnings.append(
-                                {"file": Path(source), "message": outcome["warning"]}
-                            )
+                        else:
+                            output = outcome.get("output")
+                            if output is not None:
+                                outputs.append(output)
+                            if outcome.get("warning"):
+                                warnings.append(
+                                    {
+                                        "file": Path(source),
+                                        "message": outcome["warning"],
+                                    }
+                                )
 
                         advance()
                 except KeyboardInterrupt:
@@ -210,7 +223,7 @@ def _process_parallel_archives(
                 if not aborted:
                     executor.shutdown(wait=True)
 
-    return processed, failures, warnings
+    return processed, failures, warnings, outputs
 
 
 def run_archive_extraction(progress_factory=None, seven_zip_path=None):
@@ -247,6 +260,7 @@ def run_archive_extraction(progress_factory=None, seven_zip_path=None):
         ) from exc
 
     start_time = time()
+    reset_cancel()
     capacity = available_cpus()
     budget = cpu_budget(capacity)
     logger.debug(
@@ -263,7 +277,7 @@ def run_archive_extraction(progress_factory=None, seven_zip_path=None):
         plural(len(archives), "file"),
         workers,
     )
-    processed, failures, warnings = _process_parallel_archives(
+    processed, failures, warnings, outputs = _process_parallel_archives(
         plan,
         "archive",
         "Extracting archives",
@@ -279,7 +293,9 @@ def run_archive_extraction(progress_factory=None, seven_zip_path=None):
     )
 
     logger.info("[3/3] Cleaning up...")
-    deleted_dirs_count = remove_empty_directories(".", preserve=preserved_dirs)
+    preserve = set(preserved_dirs)
+    preserve.update(_path_key(output) for output in outputs)
+    deleted_dirs_count = remove_empty_directories(".", preserve=preserve)
 
     if deleted_dirs_count:
         logger.info(

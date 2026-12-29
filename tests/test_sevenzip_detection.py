@@ -14,6 +14,7 @@ import tempfile
 import threading
 import tomllib
 import unittest
+import warnings
 import zipfile
 from pathlib import Path
 from unittest import mock
@@ -854,6 +855,81 @@ class RegressionFixTests(unittest.TestCase):
             extract_addons._fastgmad_reason("", 3), "it exited with code 3"
         )
 
+    def test_fastgmad_reason_ignores_indented_injected_error_line(self):
+        self.assertEqual(
+            extract_addons._fastgmad_reason(
+                "WEntry name 'x\n Eforged'\nEGMA is truncated\n", 1
+            ),
+            "GMA is truncated",
+        )
+
+    def test_dotted_stem_gma_file_keeps_its_dotted_name(self):
+        (self.tmp / "My.Addon").write_bytes(b"GMADrest")
+        (self.tmp / "Already.gma").write_bytes(b"GMADrest")
+
+        renamed = extract_addons.add_extension_to_files_without_format()
+
+        self.assertEqual(renamed, 1)
+        self.assertTrue((self.tmp / "My.Addon.gma").is_file())
+        self.assertFalse((self.tmp / "My.Addon").exists())
+        self.assertTrue((self.tmp / "Already.gma").is_file())
+
+    def test_existing_leftover_file_fails_before_extraction(self):
+        (self.tmp / "Leftover").write_text("not a directory", encoding="utf-8")
+
+        with self.assertRaises(RuntimeError) as caught:
+            extract_addons.run_addon_extraction({"7z": "unused", "fastgmad": "unused"})
+
+        self.assertIn("Cannot write to the current folder", str(caught.exception))
+        self.assertFalse((self.tmp / "Extracted-Addons").exists())
+
+    def test_unwritable_extracted_addons_fails_during_preparation(self):
+        (self.tmp / "Extracted-Addons").mkdir()
+
+        with (
+            mock.patch.object(Path, "touch", side_effect=PermissionError("denied")),
+            self.assertRaises(RuntimeError) as caught,
+        ):
+            extract_addons.run_addon_extraction({"7z": "unused", "fastgmad": "unused"})
+
+        self.assertIn("Cannot write to the current folder", str(caught.exception))
+
+    def test_gma_output_directory_error_is_not_reported_as_tool_failure(self):
+        gma = self.tmp / "a.gma"
+        gma.write_bytes(b"GMAD")
+        with mock.patch.object(Path, "mkdir", side_effect=PermissionError("denied")):
+            outcome = extract_addons.extract_gma_file(gma, "fastgmad")
+
+        self.assertFalse(outcome["success"])
+        self.assertIn("Could not create output folder", outcome["error"])
+        self.assertNotIn("Could not run fastgmad", outcome["error"])
+
+    def test_failed_early_gma_removes_empty_partial_directory(self):
+        empty = self.tmp / "Extracted-Addons" / "Addon"
+        empty.mkdir(parents=True)
+        source = self.tmp / "bad.gma"
+        source.write_bytes(b"GMAD")
+
+        utils.record_failure(source, empty, "bad header")
+
+        self.assertFalse(empty.exists())
+        self.assertTrue((self.tmp / "Failed-Extracts" / "bad.gma").is_file())
+
+    def test_fastgmad_summary_rejects_boolean_and_float_version(self):
+        base = {
+            "v": 1,
+            "entries": 1,
+            "bad_names": 0,
+            "crc_checked": 1,
+            "crc_mismatch": 0,
+        }
+        for value in (True, 1.0):
+            with self.subTest(value=value):
+                data = dict(base, v=value)
+                self.assertIsNone(
+                    extract_addons._read_fastgmad_summary(json.dumps(data))
+                )
+
     def test_strict_probe_is_bounded_and_does_not_cache_timeout(self):
         path = "probe-fastgmad-timeout-case"
         extract_addons._strict_probe_cache.pop(path, None)
@@ -909,9 +985,38 @@ class RegressionFixTests(unittest.TestCase):
             )
 
         self.assertEqual(summary["failed"], 1)
+        self.assertEqual(summary["succeeded"], 0)
+        self.assertEqual(summary["warned"], 0)
         self.assertEqual(len(summary["failures"]), 1)
         self.assertEqual(summary["failures"][0]["file"], Path("a.gma"))
         self.assertIn("Could not move", summary["failures"][0]["error"])
+
+    def test_move_failure_supersedes_extraction_warning_in_counts(self):
+        (self.tmp / "a.gma").write_bytes(b"GMAD")
+
+        def warned(file, tool):
+            return {
+                "file": Path(file),
+                "success": True,
+                "returncode": 0,
+                "error": None,
+                "warning": "checksum mismatch",
+                "partial": None,
+            }
+
+        with (
+            mock.patch.object(extract_addons, "extract_gma_file", side_effect=warned),
+            mock.patch.object(
+                extract_addons, "move", side_effect=OSError("file is locked")
+            ),
+        ):
+            summary = extract_addons.run_addon_extraction(
+                {"7z": "unused", "fastgmad": "unused"}
+            )
+
+        self.assertEqual(summary["succeeded"], 0)
+        self.assertEqual(summary["warned"], 0)
+        self.assertEqual(summary["failed"], 1)
 
     def test_concurrent_same_name_archives_keep_both_leftovers(self):
         for subdir in ("a", "b"):
@@ -949,6 +1054,181 @@ class RegressionFixTests(unittest.TestCase):
             ["same-1.zip", "same.zip"],
         )
 
+    def test_invalid_or_truncated_zip_signatures_fail(self):
+        cases = (
+            ("empty.zip", b""),
+            ("eocd-stub.zip", b"PK\x05\x06"),
+            ("central-stub.zip", b"PK\x01\x02"),
+        )
+        for name, payload in cases:
+            with self.subTest(name=name):
+                archive = self.tmp / name
+                archive.write_bytes(payload)
+                out = self.tmp / f"out-{name}"
+                out.mkdir()
+                ok, _kind, _code, _message = run_sevenzip_extraction(
+                    str(SEVEN_ZIP), archive, out
+                )
+                self.assertFalse(ok)
+
+    def test_zip_zero_length_entry_is_checked_after_extraction(self):
+        archive = self.tmp / "empty-entry.zip"
+        with zipfile.ZipFile(archive, "w", zipfile.ZIP_STORED) as bundle:
+            bundle.writestr("empty.txt", b"")
+        out = self.tmp / "out-empty-entry"
+        out.mkdir()
+
+        ok, _kind, _code, message = run_sevenzip_extraction(
+            str(SEVEN_ZIP), archive, out
+        )
+        self.assertTrue(ok, message)
+        (out / "empty.txt").unlink()
+
+        state, _reason = utils._zip_verdict(archive, out)
+        self.assertEqual(state, "damaged")
+
+    def test_duplicate_tar_members_use_last_occurrence(self):
+        archive = self._make_tar(
+            "duplicate.tar", [("f.txt", b"abc"), ("f.txt", b"abcdefg")]
+        )
+        out = self.tmp / "out-duplicate-tar"
+        out.mkdir()
+
+        ok, _kind, _code, message = run_sevenzip_extraction(
+            str(SEVEN_ZIP), archive, out
+        )
+
+        self.assertTrue(ok, message)
+        self.assertEqual((out / "f.txt").read_bytes(), b"abcdefg")
+
+    def test_duplicate_zip_members_use_last_occurrence(self):
+        archive = self.tmp / "duplicate.zip"
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)
+            with zipfile.ZipFile(archive, "w", zipfile.ZIP_STORED) as bundle:
+                bundle.writestr("f.txt", b"abc")
+                bundle.writestr("f.txt", b"abcdefg")
+        out = self.tmp / "out-duplicate-zip"
+        out.mkdir()
+
+        ok, _kind, _code, message = run_sevenzip_extraction(
+            str(SEVEN_ZIP), archive, out
+        )
+
+        self.assertTrue(ok, message)
+        self.assertEqual((out / "f.txt").read_bytes(), b"abcdefg")
+
+    def test_tar_hard_link_to_missing_target_fails(self):
+        link = tarfile.TarInfo("b.txt")
+        link.type = tarfile.LNKTYPE
+        link.linkname = "missing.txt"
+        archive = self._make_tar("missing-link.tar", [("a.txt", b"ok"), link])
+        out = self.tmp / "out-missing-link"
+        out.mkdir()
+
+        ok, _kind, _code, _message = run_sevenzip_extraction(
+            str(SEVEN_ZIP), archive, out
+        )
+
+        self.assertFalse(ok)
+
+    def test_empty_tar_and_tar_gz_are_valid(self):
+        empty_tar = self.tmp / "empty.tar"
+        with tarfile.open(empty_tar, "w"):
+            pass
+        empty_tar_gz = self.tmp / "empty.tar.gz"
+        with tarfile.open(empty_tar_gz, "w:gz"):
+            pass
+        for archive in (empty_tar, empty_tar_gz):
+            with self.subTest(archive=archive.name):
+                out = self.tmp / f"out-{archive.name}"
+                out.mkdir()
+                ok, _kind, _code, message = run_sevenzip_extraction(
+                    str(SEVEN_ZIP), archive, out
+                )
+                self.assertTrue(ok, message)
+
+    def test_unique_name_preserves_known_suffixes_and_appends_for_dotted_dirs(self):
+        (self.tmp / "My.Addon").mkdir()
+        (self.tmp / "foo.tar.gz").write_bytes(b"x")
+
+        dotted = utils.unique_name(Path("My.Addon"))
+        compound = utils.unique_name(Path("foo.tar.gz"))
+
+        self.assertEqual(dotted.name, "My.Addon-1")
+        self.assertEqual(compound.name, "foo-1.tar.gz")
+
+    def test_archive_in_subdirectory_extracts_beside_source(self):
+        source_dir = self.tmp / "pack"
+        source_dir.mkdir()
+        archive = source_dir / "Addon.zip"
+        with zipfile.ZipFile(archive, "w", zipfile.ZIP_STORED) as bundle:
+            bundle.writestr("a.txt", b"hello")
+        leftover = self.tmp / "Leftover"
+        leftover.mkdir()
+
+        outcome = extract_archives.extract_archive(archive, leftover, str(SEVEN_ZIP))
+
+        self.assertTrue(outcome["success"], outcome["error"])
+        self.assertEqual((source_dir / "Addon" / "a.txt").read_bytes(), b"hello")
+        self.assertFalse((self.tmp / "Addon").exists())
+        self.assertTrue((leftover / "Addon.zip").is_file())
+
+    def test_archive_named_failed_extracts_avoids_quarantine_folder(self):
+        archive = self.tmp / "Failed-Extracts.zip"
+        with zipfile.ZipFile(archive, "w", zipfile.ZIP_STORED) as bundle:
+            bundle.writestr("a.txt", b"hello")
+        leftover = self.tmp / "Leftover"
+        leftover.mkdir()
+
+        outcome = extract_archives.extract_archive(archive, leftover, str(SEVEN_ZIP))
+
+        self.assertTrue(outcome["success"], outcome["error"])
+        self.assertTrue((self.tmp / "Failed-Extracts-1" / "a.txt").is_file())
+        self.assertFalse((self.tmp / "Failed-Extracts").exists())
+
+    def test_empty_directories_created_by_successful_archive_are_preserved(self):
+        archive = self.tmp / "empty-dirs.tar"
+        info = tarfile.TarInfo("empty")
+        info.type = tarfile.DIRTYPE
+        with tarfile.open(archive, "w") as bundle:
+            bundle.addfile(info)
+
+        summary = extract_archives.run_archive_extraction(seven_zip_path=str(SEVEN_ZIP))
+
+        self.assertEqual(summary["failed"], 0, summary)
+        self.assertTrue((self.tmp / "empty-dirs" / "empty").is_dir())
+
+    def test_relative_existing_path_is_rejected_by_path_prompt_validation(self):
+        (self.tmp / "local-tool.exe").write_bytes(b"MZ")
+
+        error = ui._invalid_path_message("local-tool.exe")
+
+        self.assertIsNotNone(error)
+        self.assertIn("absolute", error.lower())
+
+    def test_unknown_bytes_before_zip_central_directory_fall_back(self):
+        archive = self.tmp / "gap.zip"
+        with zipfile.ZipFile(archive, "w", zipfile.ZIP_STORED) as bundle:
+            bundle.writestr("a.txt", b"hello")
+        raw = bytearray(archive.read_bytes())
+        eocd = raw.rfind(b"PK\x05\x06")
+        _cd_size, cd_off = struct.unpack_from("<II", raw, eocd + 12)
+        record = b"PK\x06\x08" + struct.pack("<I", 4) + b"TEST"
+        updated = raw[:cd_off] + record + raw[cd_off:]
+        new_eocd = eocd + len(record)
+        struct.pack_into("<I", updated, new_eocd + 16, cd_off + len(record))
+        archive.write_bytes(updated)
+        out = self.tmp / "out-gap"
+        out.mkdir()
+
+        ok, _kind, _code, message = run_sevenzip_extraction(
+            str(SEVEN_ZIP), archive, out
+        )
+        self.assertTrue(ok, message)
+        self.assertEqual((out / "a.txt").read_bytes(), b"hello")
+        self.assertIsNone(utils._zip_verdict(archive, out))
+
 
 class UiAndCliTests(unittest.TestCase):
     def test_prompt_validates_paths_and_accepts_uppercase_answer(self):
@@ -982,6 +1262,59 @@ class UiAndCliTests(unittest.TestCase):
         self.assertEqual(result, {"7z": str(good)})
         self.assertEqual(seen, [("7z", str(bad)), ("7z", str(good))])
         self.assertFalse(calls[-1]["case_sensitive"])
+
+    def test_prompt_unescapes_shell_drag_and_drop_path(self):
+        validator = mock.Mock(return_value=None)
+        with (
+            mock.patch.object(ui.platform, "system", return_value="Linux"),
+            mock.patch.object(ui, "_invalid_path_message", return_value=None),
+            mock.patch.object(
+                ui.Prompt,
+                "ask",
+                side_effect=[r"/home/user/My\ Addons/7zz", "y"],
+            ),
+            mock.patch.object(ui, "console"),
+        ):
+            result = ui.prompt_absolute_paths(["7z"], validator=validator)
+
+        self.assertEqual(result, {"7z": "/home/user/My Addons/7zz"})
+        validator.assert_called_once_with("7z", "/home/user/My Addons/7zz")
+
+    def test_tool_failure_panel_shows_startup_reason(self):
+        with ui.console.capture() as capture:
+            ui.render_tool_failure_panel({"7z": "it could not be started"})
+        output = capture.get()
+
+        self.assertIn("TOOL STARTUP FAILED", output)
+        self.assertIn("it could not be started", output)
+
+    def test_addon_summary_shows_rename_failures_even_without_found_files(self):
+        summary = {
+            "elapsed": "0.0s",
+            "bin_found": 0,
+            "gma_found": 0,
+            "bin_processed": 0,
+            "gma_processed": 0,
+            "succeeded": 0,
+            "renamed": 0,
+            "directories_cleaned": 0,
+            "moved": 0,
+            "warnings": [],
+            "failures": [
+                {
+                    "file": Path("Addon"),
+                    "success": False,
+                    "error": "Could not rename Addon: Addon.gma already exists.",
+                }
+            ],
+        }
+        with ui.console.capture() as capture:
+            ui.render_addon_summary(summary)
+        output = capture.get()
+
+        self.assertIn("COMPLETED WITH FAILURES", output)
+        self.assertIn("Could not rename Addon", output)
+        self.assertNotIn("No .bin or .gma files found.", output)
 
     def test_cli_eof_during_pause_exits_with_failure(self):
         with (

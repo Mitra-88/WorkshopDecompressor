@@ -98,7 +98,7 @@ WorkshopDecompressor/
 | Path | Purpose | Contents | Conventions |
 |---|---|---|---|
 | `workshop_decompressor/` | Python application package | 7 modules plus package entry files | Relative imports inside the package; `cli.py` is the entry point |
-| `tests/` | Correctness and benchmark tests | 12 test modules, 1 helper, 9 fixtures | `test_*.py` modules; fixtures live in `tests/fixtures/` |
+| `tests/` | Correctness and benchmark tests | 13 test modules, 1 helper, 9 fixtures | `test_*.py` modules; fixtures live in `tests/fixtures/` |
 | `benchmarks/` | Benchmark harness | 4 benchmark modules | Runs with or without `-m benchmarks.bench_concurrency`; imports from the package and works against a chosen core directory |
 | `resources/bin/` | Bundled native tools | `Darwin`, `Linux`, `Windows` directories | Each OS directory contains `7zz`, `fastgmad`, and licenses |
 | `assets/` | Documentation assets | Icon files, README images, screenshot | Binary image files; referenced by README and build commands |

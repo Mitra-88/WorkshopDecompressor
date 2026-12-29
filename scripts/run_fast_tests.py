@@ -21,6 +21,7 @@ EXISTING_MODULES = (
     "test_no_color.py",
     "test_tool_recovery.py",
     "test_tool_versions.py",
+    "test_helper_scripts.py",
     "test_update_check.py",
 )
 BENCH_PATTERN = "test_bench_*.py"
@@ -49,8 +50,10 @@ def fast_test_files():
 def main():
     files = fast_test_files()
     for path in (ROOT, TEST_DIR):
-        if str(path) not in sys.path:
-            sys.path.insert(0, str(path))
+        value = str(path)
+        while value in sys.path:
+            sys.path.remove(value)
+        sys.path.insert(0, value)
     loader = unittest.TestLoader()
     suite = unittest.TestSuite()
     for filename in files:
