@@ -1,0 +1,32 @@
+[workspace]
+members = [
+    "third_party/fastgmad/fastgmad-lib",
+    "third_party/fastgmad/fastgmad-bin",
+]
+default-members = [
+    "third_party/fastgmad/fastgmad-lib",
+    "third_party/fastgmad/fastgmad-bin",
+]
+resolver = "3"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+debug = false
+strip = "symbols"
+debug-assertions = false
+overflow-checks = false
+incremental = false
+
+[profile.dev]
+opt-level = 0
+debug = false
+strip = "none"
+debug-assertions = false
+overflow-checks = false
+lto = "off"
+panic = "abort"
+incremental = true
+codegen-units = 256
