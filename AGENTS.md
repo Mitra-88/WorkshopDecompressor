@@ -31,7 +31,8 @@ Workshop Decompressor: Python CLI (3.15, uv-managed, Rich UI) that unpacks Garry
 | `third_party/fastgmad` | Rust fork, the `.gma` extraction engine | `Src/Bin/<OS>/fastgmad[.exe]` |
 | `third_party/gmad` | original C++ gmad, reference only | not built or shipped |
 
-- `third_party/` is untracked here and is not a submodule: each subproject is an independent clone with its own `.git` and `AGENTS.md`. Read it before editing there, commit inside that repo, and never `git add` them to this repo.
+- `third_party/7zip`, `third_party/fastgmad`, and `third_party/gmad` are Git submodules. Initialize them with `git submodule update --init --recursive`. Each submodule has its own repository and `AGENTS.md`; read it, commit and push inside that repository, then commit the updated submodule pointer in this repository.
+- The root `Cargo.toml` mirrors the fastgmad workspace for editor support and root-level Cargo commands. `third_party/fastgmad/Cargo.toml` remains the source of truth for standalone builds and CI; keep the workspace profiles and both `Cargo.lock` files in sync. The root `.cargo/config.toml` includes fastgmad's target configuration.
 - Binaries in `Src/Bin`: `7zz` comes from the 7zip `nightly` release; fastgmad Windows/Linux hashes match the 0.8.0 build folder recorded in third_party/fastgmad RESUME (code at `5cbec78`, crates 0.7.0), Darwin is an older build with unknown provenance and no `--strict`. Replace only as whole per-OS pairs; never hand-edit.
 
 ## Behaviour that is easy to break

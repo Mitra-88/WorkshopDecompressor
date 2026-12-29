@@ -8,6 +8,9 @@
 - Ruff 0.17.8 or later
 - uv 0.14.0 or later
 
+> [!NOTE]
+> Clone with `git clone --recurse-submodules https://github.com/Mitra-88/WorkshopDecompressor.git`, or run `git submodule update --init --recursive` in an existing checkout, to populate `third_party/`.
+
 ## Windows
 
 In PowerShell:
@@ -79,5 +82,6 @@ uv run python Src/Test/test_gma_volume.py --generate-only
 ## Notes
 
 - `Src/core` is not a Python package. Modules import each other flatly, and tests add `Src/core` to `sys.path`.
-- `third_party/` is untracked and not a submodule. Build or edit those tools in their own repositories.
+- `third_party/7zip`, `third_party/fastgmad`, and `third_party/gmad` are Git submodules. Build or edit those tools in their own repositories, then update the parent submodule pointer.
+- The root `Cargo.toml` mirrors the fastgmad workspace for root-level Cargo commands and editor support. `third_party/fastgmad/Cargo.toml` remains the standalone workspace used by its CI; keep the profiles and both `Cargo.lock` files in sync.
 - The version string `2.9.0` must match in `Src/core/utils.py` (`APP_VERSION`), `version.txt`, and `pyproject.toml`.

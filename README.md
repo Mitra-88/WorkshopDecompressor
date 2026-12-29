@@ -105,7 +105,7 @@ When it finishes, unpacked files are in `Extracted-Addons`, or in a folder next 
 
 ## Building from Source
 
-See [BUILD.md](BUILD.md). With [uv](https://docs.astral.sh/uv/) installed, setup is:
+See [BUILD.md](BUILD.md). Clone with `git clone --recurse-submodules https://github.com/Mitra-88/WorkshopDecompressor.git`, or run `git submodule update --init --recursive` in an existing checkout, to include `third_party/`. With [uv](https://docs.astral.sh/uv/) installed, setup is:
 
 ```sh
 uv sync --frozen

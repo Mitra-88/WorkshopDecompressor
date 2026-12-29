@@ -1,0 +1,9 @@
+[submodule "third_party/fastgmad"]
+	path = third_party/fastgmad
+	url = https://github.com/Mitra-88/fastgmad.git
+[submodule "third_party/7zip"]
+	path = third_party/7zip
+	url = https://github.com/Mitra-88/7zip.git
+[submodule "third_party/gmad"]
+	path = third_party/gmad
+	url = https://github.com/Mitra-88/gmad.git
