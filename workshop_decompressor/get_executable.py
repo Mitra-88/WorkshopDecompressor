@@ -1,0 +1,595 @@
+import hashlib
+import http.client
+import json
+import logging
+import os
+import platform
+import shutil
+import stat
+import sys
+import tarfile
+import tempfile
+import time
+import urllib.error
+import urllib.request
+import zipfile
+from contextlib import nullcontext
+from pathlib import Path
+from subprocess import DEVNULL, SubprocessError, run
+
+from . import ui
+
+logger = logging.getLogger("workshop.executables")
+
+TOOL_RELEASE_REPOS = {
+    "7z": "Mitra-88/7zip",
+    "fastgmad": "Mitra-88/fastgmad",
+}
+
+_OS_KEYWORDS = {
+    "Windows": ("windows",),
+    "Linux": ("linux",),
+    "Darwin": ("macos", "darwin"),
+}
+
+_API_TIMEOUT = 20
+_DOWNLOAD_TIMEOUT = 60
+_DOWNLOAD_RETRIES = 3
+_RETRY_DELAY = 2
+_CHUNK_SIZE = 64 * 1024
+_SMOKE_TEST_TIMEOUT = 10
+
+
+def _get_base_dir() -> Path:
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parents[1]
+
+
+def _bundled_bin_dir(system):
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        return Path(meipass) / "resources" / "bin" / system
+    return None
+
+
+def _executables_for(system):
+    return {
+        "7z": "7zz.exe" if system == "Windows" else "7zz",
+        "fastgmad": "fastgmad.exe" if system == "Windows" else "fastgmad",
+    }
+
+
+def _open_url(url, timeout):
+    request = urllib.request.Request(
+        url,
+        headers={"User-Agent": "WorkshopDecompressor", "Accept": "*/*"},
+    )
+    return urllib.request.urlopen(request, timeout=timeout)
+
+
+def _unlink_quiet(path):
+    try:
+        Path(path).unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _matches_keyword(name, keywords):
+    if isinstance(keywords, str):
+        keywords = (keywords,)
+    lowered = name.lower()
+    return any(keyword in lowered for keyword in keywords)
+
+
+def _fetch_release_asset(repo, system_keyword):
+    url = f"https://api.github.com/repos/{repo}/releases/tags/nightly"
+
+    for attempt in range(_DOWNLOAD_RETRIES):
+        try:
+            with _open_url(url, _API_TIMEOUT) as response:
+                release = json.load(response)
+            if not isinstance(release, dict):
+                logger.warning(
+                    "The %s nightly release response had an unexpected format.",
+                    repo,
+                )
+                return None
+            break
+        except ValueError as exc:
+            logger.warning(
+                "The %s nightly release response was not valid JSON (%s).",
+                repo,
+                exc,
+            )
+            return None
+        except urllib.error.HTTPError as exc:
+            if exc.code >= 500 and attempt < _DOWNLOAD_RETRIES - 1:
+                time.sleep(_RETRY_DELAY)
+                continue
+            logger.warning(
+                "GitHub returned %s for the %s nightly release. Not retrying: "
+                "403 usually means the unauthenticated rate limit is used up.",
+                exc.code,
+                repo,
+            )
+            return None
+        except urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError:
+            if attempt < _DOWNLOAD_RETRIES - 1:
+                time.sleep(_RETRY_DELAY)
+                continue
+            logger.warning("Could not reach GitHub for the %s nightly release.", repo)
+            return None
+
+    assets = release.get("assets")
+    if not isinstance(assets, list):
+        logger.warning(
+            "The %s nightly release response had an unexpected format.",
+            repo,
+        )
+        return None
+
+    matches = [
+        asset
+        for asset in assets
+        if isinstance(asset, dict)
+        and isinstance(asset.get("name"), str)
+        and _matches_keyword(asset["name"], system_keyword)
+    ]
+
+    if len(matches) != 1:
+        keyword_text = (
+            system_keyword
+            if isinstance(system_keyword, str)
+            else "/".join(system_keyword)
+        )
+        logger.warning(
+            "Expected exactly one %s asset on the %s nightly release, found %d.",
+            keyword_text,
+            repo,
+            len(matches),
+        )
+        return None
+
+    asset = matches[0]
+    digest = asset.get("digest") if isinstance(asset.get("digest"), str) else ""
+    size = asset.get("size")
+    download_url = asset.get("browser_download_url")
+    algo, _, expected_hash = digest.partition(":")
+
+    if (
+        not isinstance(download_url, str)
+        or not download_url
+        or algo not in ("sha256", "sha512")
+        or not expected_hash
+        or isinstance(size, bool)
+        or not isinstance(size, int)
+        or size <= 0
+    ):
+        logger.warning(
+            "The %s nightly asset has no usable download URL, sha256/sha512 "
+            "digest, or size, refusing to download it.",
+            repo,
+        )
+        return None
+
+    return download_url, algo, expected_hash, size
+
+
+def _download_verified(
+    url, algo, expected_hash, expected_size, temp_path, progress_factory=None
+):
+    progress_factory = progress_factory or (
+        lambda description, total: nullcontext(lambda step: None)
+    )
+    temp_path = Path(temp_path)
+
+    for attempt in range(_DOWNLOAD_RETRIES):
+        hasher = hashlib.new(algo)
+        received = 0
+
+        local_error = None
+        try:
+            with open(temp_path, "wb") as out_file:
+                try:
+                    with (
+                        _open_url(url, _DOWNLOAD_TIMEOUT) as response,
+                        progress_factory(Path(url).name, expected_size) as advance,
+                    ):
+                        while chunk := response.read(_CHUNK_SIZE):
+                            hasher.update(chunk)
+                            received += len(chunk)
+                            try:
+                                out_file.write(chunk)
+                            except OSError as exc:
+                                local_error = exc
+                                break
+                            advance(len(chunk))
+                except urllib.error.HTTPError as exc:
+                    _unlink_quiet(temp_path)
+                    if exc.code >= 500 and attempt < _DOWNLOAD_RETRIES - 1:
+                        time.sleep(_RETRY_DELAY)
+                        continue
+                    logger.warning(
+                        "Could not download the tool bundle (HTTP %s).", exc.code
+                    )
+                    return False
+                except (
+                    urllib.error.URLError,
+                    http.client.HTTPException,
+                    TimeoutError,
+                    OSError,
+                ):
+                    _unlink_quiet(temp_path)
+                    if attempt < _DOWNLOAD_RETRIES - 1:
+                        time.sleep(_RETRY_DELAY)
+                        continue
+                    logger.warning("Could not download the tool bundle from GitHub.")
+                    return False
+        except OSError as exc:
+            local_error = exc
+
+        if local_error is not None:
+            _unlink_quiet(temp_path)
+            logger.warning(
+                "Could not write the downloaded tool to %s (%s).",
+                temp_path,
+                local_error,
+            )
+            return False
+
+        if received != expected_size or hasher.hexdigest() != expected_hash:
+            _unlink_quiet(temp_path)
+            if attempt < _DOWNLOAD_RETRIES - 1:
+                time.sleep(_RETRY_DELAY)
+                continue
+            logger.warning(
+                "The download did not match the published checksum and size "
+                "(got %d bytes), it was deleted.",
+                received,
+            )
+            return False
+
+        return True
+
+    return False
+
+
+def _extract_tool(archive_path, member_name, dest_path):
+    try:
+        fd, temp_name = tempfile.mkstemp(
+            prefix=f".{dest_path.name}.", suffix=".part", dir=dest_path.parent
+        )
+        os.close(fd)
+    except OSError:
+        return False
+
+    temp_path = Path(temp_name)
+    try:
+        if zipfile.is_zipfile(archive_path):
+            with zipfile.ZipFile(archive_path) as bundle:
+                match = next(
+                    (
+                        info
+                        for info in bundle.infolist()
+                        if not info.is_dir() and Path(info.filename).name == member_name
+                    ),
+                    None,
+                )
+
+                if match is None:
+                    return False
+
+                with bundle.open(match) as src, open(temp_path, "wb") as out:
+                    shutil.copyfileobj(src, out)
+        elif tarfile.is_tarfile(archive_path):
+            with tarfile.open(archive_path) as bundle:
+                match = next(
+                    (
+                        member
+                        for member in bundle.getmembers()
+                        if member.isfile() and Path(member.name).name == member_name
+                    ),
+                    None,
+                )
+
+                if match is None:
+                    return False
+
+                with bundle.extractfile(match) as src, open(temp_path, "wb") as out:
+                    shutil.copyfileobj(src, out)
+        else:
+            return False
+
+        for attempt in range(5):
+            try:
+                os.replace(temp_path, dest_path)
+                return True
+            except OSError:
+                if attempt == 4:
+                    raise
+                time.sleep(0.05)
+        return False
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("Could not extract %s from %s: %s", member_name, archive_path, exc)
+        return False
+    finally:
+        _unlink_quiet(temp_path)
+
+
+def _infer_tool_name(exe_path):
+    name = Path(exe_path).name.lower()
+    if "fastgmad" in name:
+        return "fastgmad"
+    if "7z" in name:
+        return "7z"
+    return None
+
+
+def _startup_failure(exe_path, tool_name=None):
+    tool_name = tool_name or _infer_tool_name(exe_path)
+    command = [str(exe_path)] if tool_name == "fastgmad" else [str(exe_path), "--help"]
+
+    try:
+        result = run(
+            command,
+            stdin=DEVNULL,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=_SMOKE_TEST_TIMEOUT,
+            check=False,
+        )
+    except SubprocessError:
+        return "it did not finish starting up"
+    except OSError:
+        return "it could not be started"
+
+    output = f"{result.stdout}\n{result.stderr}".lower()
+
+    if tool_name == "fastgmad":
+        if result.returncode == 2 and "fastgmad" in output:
+            return None
+        if result.returncode != 2:
+            return f"it stopped right away with exit code {result.returncode}"
+        return "it did not show fastgmad usage"
+
+    if tool_name == "7z":
+        if result.returncode == 0 and "7-zip" in output:
+            return None
+        if result.returncode != 0:
+            return f"it stopped right away with exit code {result.returncode}"
+        return "it did not identify itself as 7-Zip"
+
+    if result.returncode == 0 and output.strip():
+        return None
+    if result.returncode != 0:
+        return f"it stopped right away with exit code {result.returncode}"
+    return "it produced no output"
+
+
+def _recover_missing_tools(missing, bin_dir, progress_factory=None):
+    system = platform.system()
+    system_keyword = _OS_KEYWORDS.get(system)
+
+    if system_keyword is None:
+        logger.warning("Unsupported platform %r for tool download.", system)
+        return {}
+
+    try:
+        bin_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        logger.warning("Cannot create %s (%s), skipping tool download.", bin_dir, exc)
+        return {}
+
+    filenames = _executables_for(system)
+    recovered = {}
+
+    for name in missing:
+        repo = TOOL_RELEASE_REPOS.get(name)
+
+        if repo is None:
+            continue
+
+        logger.info("Looking up %s on the %s nightly release...", name, repo)
+        asset = _fetch_release_asset(repo, system_keyword)
+
+        if asset is None:
+            continue
+
+        url, algo, expected_hash, expected_size = asset
+        try:
+            fd, temp_name = tempfile.mkstemp(prefix=f".{name}-download-", dir=bin_dir)
+            os.close(fd)
+        except OSError as exc:
+            logger.warning("Cannot create a temporary download file (%s).", exc)
+            continue
+        temp_archive = Path(temp_name)
+
+        try:
+            logger.info("Downloading %s...", Path(url).name)
+
+            if not _download_verified(
+                url,
+                algo,
+                expected_hash,
+                expected_size,
+                temp_archive,
+                progress_factory,
+            ):
+                continue
+
+            logger.info("Checksum verified, extracting the tool...")
+            filename = filenames[name]
+
+            if not _extract_tool(temp_archive, filename, bin_dir / filename):
+                logger.warning(
+                    "The %s nightly bundle did not contain %s.", repo, filename
+                )
+                continue
+        finally:
+            _unlink_quiet(temp_archive)
+
+        tool_path = bin_dir / filename
+
+        try:
+            os.chmod(tool_path, tool_path.stat().st_mode | stat.S_IEXEC)
+        except OSError:
+            pass
+
+        logger.info("Checking that %s runs on this CPU...", filename)
+
+        if _startup_failure(tool_path, name):
+            logger.warning(
+                "%s was downloaded but would not run on this CPU and was removed. "
+                "It may need a newer processor (AVX2). Use the manual path option instead.",
+                filename,
+            )
+            _unlink_quiet(tool_path)
+            continue
+
+        recovered[name] = str(tool_path)
+        logger.info("Installed %s successfully.", filename)
+
+    return recovered
+
+
+def prepare_executables(exec_paths):
+    system = platform.system()
+    if system not in ("Linux", "Darwin"):
+        return
+
+    for name, executable_path in exec_paths.items():
+        try:
+            path = Path(executable_path)
+            os.chmod(path, path.stat().st_mode | stat.S_IEXEC)
+        except OSError as exc:
+            logger.warning(
+                "Could not mark %s as executable. If it fails to run, check permissions. Reason: %s",
+                name,
+                exc,
+            )
+
+        if system == "Darwin":
+            try:
+                run(
+                    ["xattr", "-d", "com.apple.quarantine", str(path)],
+                    stdout=DEVNULL,
+                    stderr=DEVNULL,
+                    check=False,
+                )
+            except OSError as exc:
+                logger.warning(
+                    "Could not clear the macOS quarantine flag on %s. If macOS refuses to open it, right-click it and choose Open. Reason: %s",
+                    name,
+                    exc,
+                )
+
+
+def _display_path(path):
+    try:
+        return path.relative_to(_get_base_dir()).as_posix()
+    except ValueError:
+        return path.as_posix()
+
+
+def locate_executables():
+    system = platform.system()
+    bin_dir = _get_base_dir() / "resources" / "bin" / system
+    bundled_bin_dir = _bundled_bin_dir(system)
+
+    found = {}
+    missing = []
+    rows = []
+
+    for name, filename in _executables_for(system).items():
+        expected_path = bin_dir / filename
+        full_path = expected_path
+        exists = full_path.is_file()
+
+        if not exists and bundled_bin_dir is not None:
+            bundled_path = bundled_bin_dir / filename
+            if bundled_path.is_file():
+                full_path = bundled_path
+                exists = True
+
+        rows.append(
+            {
+                "name": name,
+                "path": _display_path(expected_path),
+                "found": exists,
+            }
+        )
+
+        if exists:
+            found[name] = str(full_path)
+        else:
+            missing.append(name)
+
+    return found, missing, rows, bin_dir
+
+
+def _unusable_on_this_cpu(found):
+    reasons = {}
+
+    for name, path in found.items():
+        reason = _startup_failure(path, name)
+
+        if reason is not None:
+            reasons[name] = reason
+
+    return reasons
+
+
+def ensure_executable_paths():
+    found, missing, rows, bin_dir = locate_executables()
+
+    ui.render_rule("Tool Setup")
+    ui.render_tool_status(rows)
+
+    if missing:
+        ui.render_missing_tools_panel(missing)
+        ui.render_directory_status(bin_dir)
+        ui.render_spacer()
+
+        if ui.confirm_continue(
+            "Download tools",
+            (
+                "The missing tools can be downloaded from the project's nightly releases:",
+                f"Missing: {', '.join(missing)}",
+            ),
+        ):
+            downloaded = _recover_missing_tools(missing, bin_dir, ui.download_progress)
+
+            if downloaded:
+                found.update(downloaded)
+                missing = [name for name in missing if name not in downloaded]
+
+    prepare_executables(found)
+
+    unusable = _unusable_on_this_cpu(found)
+
+    if unusable:
+        ui.render_cpu_requirement_panel(unusable)
+        missing = missing + [name for name in unusable if name not in missing]
+        found = {name: path for name, path in found.items() if name not in unusable}
+
+    if missing:
+
+        def _validate_prompted_path(name, path):
+            prepare_executables({name: path})
+            return _startup_failure(path, name)
+
+        found.update(
+            ui.prompt_absolute_paths(missing, validator=_validate_prompted_path)
+        )
+        prepare_executables(found)
+    else:
+        ui.render_spacer()
+        ui.render_message(
+            "Success! All required tools were found automatically.",
+            "success",
+        )
+        ui.render_spacer()
+
+    return found

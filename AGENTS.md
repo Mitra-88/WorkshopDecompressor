@@ -7,33 +7,36 @@ Workshop Decompressor: Python CLI (3.15, uv-managed, Rich UI) that unpacks Garry
 | Task | Command |
 |------|---------|
 | Install | `uv python install 3.15` then `uv sync --frozen` |
-| Run CLI (CWD = folder to extract, never the repo root) | `uv run python Src/Core/cli.py` |
-| Fast test subset (what CI runs) | `uv run python -m unittest discover -s Src/Test -p test_sevenzip_detection.py -v` |
-| Full suite (writes ~1 GB to temp) | `uv run python -m unittest discover -s Src/Test -v` |
-| Volume fixtures only | `uv run python Src/Test/test_gma_volume.py --generate-only` |
+| Run CLI (CWD = folder to extract, never the repo root) | `uv run python main.py` |
+| Fast test subset (what CI runs) | `uv run python scripts/run_fast_tests.py` |
+| Full suite (writes ~1 GB to temp) | `uv run python -m unittest discover -s tests -v` |
+| Volume fixtures only | `uv run python -m tests.test_gma_volume --generate-only` |
 | Format, then lint | `uv run ruff format .` and `uv run ruff check .` |
-| Concurrency benchmark (Windows Job Object CPU/memory) | `uv run python Src/Test/bench_concurrency.py --cases volume,archive_multi_7z --repeats 5 --output results.json` |
-| Build | `BUILD.md`; `.github/workflows/build.yml` is the real source of truth |
+| Concurrency benchmark (Windows Job Object CPU/memory) | `uv run python benchmarks/bench_concurrency.py --cases volume,archive_multi_7z --repeats 5 --output results.json` |
+| Build | `docs/BUILD.md`; `.github/workflows/build.yml` is the real source of truth |
 
 ## Layout
 
-- `Src/Core/cli.py`: entry point, menu loop, per-choice crash guard.
-- `Src/Core/extract_addons.py`, `extract_archives.py`: the two pipelines (scan, pool, Leftover, summary). `utils.py`: 7-Zip runner, `unique_name`, CPU budget and stage planning, version identity. `get_executable.py`: tool discovery, self-repair, CPU smoke test. `ui.py`: Rich theme, logging, prompts (the only module talking to the terminal). `update_check.py`: background GitHub release check.
-- `Src/Core` is not a package: modules import each other flat (`import ui`); tests prepend `Src/Core` to `sys.path`. Do not convert it.
-- `Src/Test/`: `unittest` suite plus binary fixtures (`Modern-Addon.gma`, `Legacy-Addon.bin`, `Sample.*`).
-- `Src/Bin/<Windows|Linux|Darwin>/`: prebuilt `7zz`/`fastgmad` and licenses, bundled into the executable and used directly in dev runs.
+- `workshop_decompressor/cli.py`: entry point and menu loop. `main.py` and `workshop_decompressor/__main__.py` launch it.
+- `workshop_decompressor/`: Python package containing `extract_addons.py`, `extract_archives.py`, `utils.py`, `get_executable.py`, `ui.py`, and `update_check.py`. Modules use relative imports; tests and tools import from `workshop_decompressor`.
+- `tests/`: `unittest` modules, benchmark tests, and binary fixtures in `tests/fixtures/`.
+- `benchmarks/`: concurrency benchmark harness and its fixture, measurement, and regression helpers.
+- `scripts/`: CI helper scripts for the fast test allowlist and bundled tool version list.
+- `resources/bin/<Windows|Linux|Darwin>/`: prebuilt `7zz`/`fastgmad` and licenses, bundled into the executable and used directly in dev runs.
+- `assets/`: application icon and README images.
+- `docs/`: build, benchmarking, and folder structure documentation.
 
 ## Subprojects
 
 | Path | Role | Output |
 |------|------|--------|
-| `third_party/7zip` | fork of ip7z/7zip; fork changes only in `.github/` and `README.md` | `Src/Bin/<OS>/7zz[.exe]` |
-| `third_party/fastgmad` | Rust fork, the `.gma` extraction engine | `Src/Bin/<OS>/fastgmad[.exe]` |
+| `third_party/7zip` | fork of ip7z/7zip; fork changes only in `.github/` and `README.md` | `resources/bin/<OS>/7zz[.exe]` |
+| `third_party/fastgmad` | Rust fork, the `.gma` extraction engine | `resources/bin/<OS>/fastgmad[.exe]` |
 | `third_party/gmad` | original C++ gmad, reference only | not built or shipped |
 
 - `third_party/7zip`, `third_party/fastgmad`, and `third_party/gmad` are Git submodules. Initialize them with `git submodule update --init --recursive`. Each submodule has its own repository and `AGENTS.md`; read it, commit and push inside that repository, then commit the updated submodule pointer in this repository.
 - The root `Cargo.toml` mirrors the fastgmad workspace for editor support and root-level Cargo commands. `third_party/fastgmad/Cargo.toml` remains the source of truth for standalone builds and CI; keep the workspace profiles and both `Cargo.lock` files in sync. The root `.cargo/config.toml` includes fastgmad's target configuration.
-- Binaries in `Src/Bin`: `7zz` comes from the 7zip `nightly` release; fastgmad Windows/Linux hashes match the 0.8.0 build folder recorded in third_party/fastgmad RESUME (code at `5cbec78`, crates 0.7.0), Darwin is an older build with unknown provenance and no `--strict`. Replace only as whole per-OS pairs; never hand-edit.
+- Binaries in `resources/bin`: `7zz` comes from the 7zip `nightly` release; fastgmad Windows/Linux hashes match the 0.8.0 build folder recorded in `third_party/fastgmad` `RESUME` (code at `5cbec78`, crates 0.7.0), Darwin is an older build with unknown provenance and no `--strict`. Replace only as whole per-OS pairs; never hand-edit.
 
 ## Behaviour that is easy to break
 
@@ -46,9 +49,9 @@ Workshop Decompressor: Python CLI (3.15, uv-managed, Rich UI) that unpacks Garry
 - `--strict` is passed only when the binary advertises it; strict mode turns every app-side warning into a failure.
 - `_sevenzip_pass` uses `stdin=DEVNULL` (else 7-Zip waits for a password). Parallel output names must come from `unique_name` (locked reservation).
 - Concurrency: `available_cpus()` = min(`process_cpu_count()`, Windows process CPU count), fallback 2; `cpu_budget()` = max(1, cpus - 2). Windows count uses `GetProcessGroupAffinity`: one group uses `GetProcessAffinityMask` bits, multiple groups sum `GetActiveProcessorCount(group)` (CPU Sets are soft, not used). `archive_thread_cap()` gives `.7z`/`.xz`/`.tar.xz` no cap (budget), `.bz2`/`.tar.bz2` cap 2, everything else 1. `plan_extraction()` builds sequential waves: BZip2 waves use `clamp(budget // m, 1, 2)` threads and fill spare slots with 2-thread wide archives then 1-thread plain files; mixed wide waves pair two archives at `(budget - 2) // 2` threads plus plain files; lone wide with plain uses `budget - 2` threads plus plain; pure wide keeps even split (`3,3,2,2` at budget 10); leftover plain files use one pool of `min(MAX_WORKERS, budget, files)` workers. Waves run sequentially, so active child thread slots never exceed the budget. fastgmad always gets `-max-io-threads 1`; 7zz gets `-mmt{slots}` (inner tar pass 1).
-- Tools need x86-64-v3/AVX2 (Apple Silicon on macOS). `_startup_failure` is the only CPU check (`--help` exit 0 or any output means it runs); its reason is a hint, not proof. Self-repair installs into `Bin/<OS>` beside the exe (`Src/Bin/<OS>` in dev), which wins lookup over the embedded copy.
+- Tools need x86-64-v3/AVX2 (Apple Silicon on macOS). `_startup_failure` is the only CPU check (`--help` exit 0 or any output means it runs); its reason is a hint, not proof. Self-repair installs into `resources/bin/<OS>` beside the exe (`resources/bin/<OS>` in dev), which wins lookup over the embedded copy.
 - Update check runs only when stdout is a TTY and `WORKSHOP_DECOMPRESSOR_NO_UPDATE_CHECK` is unset; state is cached per user in `WorkshopDecompressor/update-check.json`.
-- Version `2.9.0` must match in `Src/Core/utils.py` `APP_VERSION`, `version.txt` (4-part) and `pyproject.toml`. Frozen builds read `build_commit.txt` and `build_tools.txt` from `_MEIPASS` (gitignored, CI-generated); unknown values print `release`/`dev`/`N/A`, never a guess.
+- Version `2.9.0` must match in `workshop_decompressor/utils.py` `APP_VERSION`, `version.txt` (4-part) and `pyproject.toml`. Frozen builds read `build_commit.txt` and `build_tools.txt` from `_MEIPASS` (gitignored, CI-generated); unknown values print `release`/`dev`/`N/A`, never a guess.
 - PyInstaller `--add-data` separator is `:` except on Windows, where CI passes `;`; a missing source aborts the build. Each one-file executable embeds only its own OS binary pair.
 
 ## Gotchas & quirks
@@ -57,11 +60,11 @@ Workshop Decompressor: Python CLI (3.15, uv-managed, Rich UI) that unpacks Garry
 - `app_version`, `build_date` and `tool_versions` are computed at import time; patch the owning module's attribute in tests. Worker counts are planned per stage, not at import.
 - Windows `os.process_cpu_count()` is an alias of `os.cpu_count()` (`Lib/os.py`), so it ignores affinity there; `utils._windows_affinity_cpus()` covers that and `_windows_affinity_cpus`/`process_cpu_count` are patched in tests. On more than 64 logical CPUs, `GetProcessAffinityMask` only covers the primary group, so multi-group processes sum `GetActiveProcessorCount` over their `GetProcessGroupAffinity` groups.
 - Set `WORKSHOP_DECOMPRESSOR_DIAGNOSTICS=1` to log DEBUG capacity, budget, per-file thread allocation, stage times and throughput; off by default.
-- `test_gma_volume.py` writes ~1 GB (60 `.gma` + 15 `.bin`), extracts with `Src/Bin/<platform.system()>` tools, and is the slow test; `--dist` runs it and leaves files in `dist/volume`, `--generate-only` skips extraction.
+- `tests/test_gma_volume.py` writes ~1 GB (60 `.gma` + 15 `.bin`), extracts with `resources/bin/<platform.system()>` tools, and is the slow test; `--dist` runs it and leaves files in `dist/volume`, `--generate-only` skips extraction.
 - Tool recovery (`get_executable.py`) takes the single asset on the `Mitra-88/7zip` or `Mitra-88/fastgmad` `nightly` release whose name contains `windows`, `linux` or `macos`, verifies the GitHub `digest` and `size`, smoke-tests with `--help`, and removes failures. Asset renames in either fork break it.
 - Root repo: `origin` is `Mitra-88/WorkshopDecompressor`. `master` is the release branch; the current `safe-extraction-testing` branch is a feature branch pending owner review, so do not merge it into `master` unasked.
-- `.gitignore` covers `build_commit.txt`, `build_tools.txt`, `.venv`, `dist/` and `graphify-out`; `uv.lock` changes only through uv. `third_party/` is deliberately untracked.
-- `.gitattributes` enforces LF; `Src/Bin/**`, images and archive fixtures are binary.
+- `.gitignore` covers `build_commit.txt`, `build_tools.txt`, `.venv`, `dist/` and `graphify-out`; `uv.lock` changes only through uv. `third_party/` is tracked as submodules.
+- `.gitattributes` enforces LF; `resources/bin/**`, images and archive fixtures are binary.
 
 ## Edit rules
 
@@ -70,13 +73,15 @@ Workshop Decompressor: Python CLI (3.15, uv-managed, Rich UI) that unpacks Garry
 - Never use em dashes in files, messages or commits.
 - Keep the `except Exception  # noqa: BLE001` boundaries and the `except A, B:` form (PEP 758; ruff normalizes it).
 - Conventional Commits; no AI attribution byline.
-- Profile with `test_gma_volume.py` or `bench_concurrency.py` before optimizing.
+- Profile with `tests/test_gma_volume.py` or `benchmarks/bench_concurrency.py` before optimizing.
 
 ## External References
 
 | Need | File |
 |------|------|
-| Per-OS build steps | `BUILD.md` |
+| Per-OS build steps | `docs/BUILD.md` |
 | User-facing behavior | `README.md` |
+| Folder structure blueprint | `docs/Project_Folders_Structure_Blueprint.md` |
+| Benchmarking guide | `docs/BENCHMARKING.md` |
 | CI build/test matrix | `.github/workflows/build.yml` |
-| Bundled tool version list | `.github/scripts/freeze_tool_versions.py` |
+| Bundled tool version list | `scripts/freeze_tool_versions.py` |

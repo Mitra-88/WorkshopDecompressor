@@ -2,10 +2,10 @@
 * text=auto eol=lf
 
 # Bundled executables: never diff, merge or line-ending convert them.
-Src/Bin/**/7zz binary
-Src/Bin/**/7zz.exe binary
-Src/Bin/**/fastgmad binary
-Src/Bin/**/fastgmad.exe binary
+resources/bin/**/7zz binary
+resources/bin/**/7zz.exe binary
+resources/bin/**/fastgmad binary
+resources/bin/**/fastgmad.exe binary
 
 # Images are binary.
 *.png binary

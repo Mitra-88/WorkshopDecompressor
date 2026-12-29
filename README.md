@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="Assets/Icon/WorkshopDecompressor-README.webp" alt="Workshop Decompressor icon" width="160" height="160">
+<img src="assets/icon/WorkshopDecompressor-README.webp" alt="Workshop Decompressor icon" width="160" height="160">
 
 # Workshop Decompressor
 
@@ -19,7 +19,7 @@
 > [!TIP]
 > Enjoy the project? A star on GitHub helps others find it.
 
-![The Workshop Decompressor console window showing the main menu](Assets/preview.png)
+![The Workshop Decompressor console window showing the main menu](assets/preview.png)
 
 </div>
 
@@ -97,7 +97,7 @@ You do not need to check this yourself. Before extraction, the program tests bot
 1. Download the program for your OS from the [latest release page](https://github.com/Mitra-88/WorkshopDecompressor/releases/latest).
 2. Put it in the folder with your addons. For SteamCMD this is usually `steamapps/workshop/content/4000`.
 
-<img src="Assets/steamcmd-preview.png" alt="Program placed in the SteamCMD addon folder" width="900">
+<img src="assets/steamcmd-preview.png" alt="Program placed in the SteamCMD addon folder" width="900">
 
 3. Run it and pick an option: `[1]` extracts addons, `[2]` extracts archives, `[3]` shows help, `[5]` toggles strict mode, `[6]` exits.
 
@@ -105,13 +105,13 @@ When it finishes, unpacked files are in `Extracted-Addons`, or in a folder next 
 
 ## Building from Source
 
-See [BUILD.md](BUILD.md). Clone with `git clone --recurse-submodules https://github.com/Mitra-88/WorkshopDecompressor.git`, or run `git submodule update --init --recursive` in an existing checkout, to include `third_party/`. With [uv](https://docs.astral.sh/uv/) installed, setup is:
+See [docs/BUILD.md](docs/BUILD.md). Clone with `git clone --recurse-submodules https://github.com/Mitra-88/WorkshopDecompressor.git`, or run `git submodule update --init --recursive` in an existing checkout, to include `third_party/`. With [uv](https://docs.astral.sh/uv/) installed, setup is:
 
 ```sh
 uv sync --frozen
 ```
 
-Benchmark profiles, baselines, and regression checks are documented in [BENCHMARKING.md](BENCHMARKING.md).
+Benchmark profiles, baselines, and regression checks are documented in [docs/BENCHMARKING.md](docs/BENCHMARKING.md).
 
 ## How to Contribute
 
@@ -138,6 +138,6 @@ This project is licensed under the [GNU General Public License v3.0](LICENSE).
 
 ## Disclaimer
 
-This project is not affiliated with or endorsed by Facepunch Studios or Valve. Garry's Mod and Steam Workshop are the property of their respective owners. The bundled 7-Zip and fastgmad binaries are distributed under their own licenses, included in `Src/Bin` and in every download.
+This project is not affiliated with or endorsed by Facepunch Studios or Valve. Garry's Mod and Steam Workshop are the property of their respective owners. The bundled 7-Zip and fastgmad binaries are distributed under their own licenses, included in `resources/bin` and in every download.
 
 _Made with care by Mitra-88_
