@@ -455,7 +455,7 @@ Illustrative POSIX-style values are shown. Numbers and IDs are examples, not rec
   "timestamp_utc": "2026-01-01T00:00:00Z",
   "application_identity": {
     "name": "WorkshopDecompressor",
-    "version": "2.9.0",
+    "version": "3.0.0",
     "commit": "abc1234",
     "dirty": false,
     "core_sha256": "example-core-sha256"
@@ -528,8 +528,8 @@ Benchmark comparison: stable (severity: none)
 Compatibility: compatible
 Harness version: 1.0.0
 Timestamp (UTC): 2026-01-02T00:00:00Z
-Baseline: run_id=baseline-run app=2.9.0 commit=abc1234 dirty=False samples=5 valid=5 invalid=0
-Candidate: run_id=candidate-run app=2.9.0 commit=def5678 dirty=False samples=5 valid=5 invalid=0
+Baseline: run_id=baseline-run app=3.0.0 commit=abc1234 dirty=False samples=5 valid=5 invalid=0
+Candidate: run_id=candidate-run app=3.0.0 commit=def5678 dirty=False samples=5 valid=5 invalid=0
 Compatibility mismatches: none
 Informational differences:
   application_identity.commit: baseline=abc1234 candidate=def5678

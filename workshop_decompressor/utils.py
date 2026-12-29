@@ -187,7 +187,7 @@ def _tool_versions():
     )
 
 
-APP_VERSION = "2.9.0"
+APP_VERSION = "3.0.0"
 app_version = f"v{APP_VERSION} ({_git_commit()})"
 build_date = _build_time().strftime("%Y-%m-%d (%A, %B %d)")
 python_version = platform.python_version()

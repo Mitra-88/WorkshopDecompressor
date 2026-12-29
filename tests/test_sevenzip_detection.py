@@ -1050,7 +1050,7 @@ class SystemInfoTests(unittest.TestCase):
 
 class VersionIdentityTests(unittest.TestCase):
     def test_app_version_names_a_real_build(self):
-        self.assertRegex(app_version, r"^v2\.9\.0 \((?:[0-9a-f]{7}|dev|release)\)$")
+        self.assertRegex(app_version, r"^v3\.0\.0 \((?:[0-9a-f]{7}|dev|release)\)$")
 
     def test_version_matches_pyproject_and_version_txt(self):
         root = TEST_DIR.parent

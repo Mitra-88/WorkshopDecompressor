@@ -1,5 +1,6 @@
 import importlib.metadata
 import platform
+import re
 import subprocess
 from pathlib import Path
 
@@ -14,7 +15,8 @@ def seven_zip_banner():
         [str(binary), "--help"], capture_output=True, text=True, check=True
     )
     first_line = next(line for line in result.stdout.splitlines() if line.strip())
-    return first_line.split(" : ")[0].strip()
+    match = re.search(r"\d+(?:\.\d+)+", first_line)
+    return f"7-Zip {match.group(0) if match else 'N/A'}"
 
 
 def main():

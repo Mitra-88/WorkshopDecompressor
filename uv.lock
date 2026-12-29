@@ -169,7 +169,7 @@ wheels = [
 
 [[package]]
 name = "workshopdecompressor"
-version = "2.9.0"
+version = "3.0.0"
 source = { virtual = "." }
 dependencies = [
     { name = "pyinstaller" },
