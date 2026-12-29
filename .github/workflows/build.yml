@@ -137,7 +137,7 @@ jobs:
 
       - name: Build with PyInstaller
         run: |
-          pyinstaller --noconfirm --onefile --console --strip --name "WorkshopDecompressor" --clean --optimize "2" --add-data "Src/build_commit.txt:." --add-data "Src/build_tools.txt:." --add-data "Src/Bin/Linux:Bin/Linux"  "Src/core/cli.py"
+          pyinstaller --noconfirm --onefile --console --strip --name "WorkshopDecompressor" --clean --optimize "2" --add-data "Src/build_commit.txt:." --add-data "Src/build_tools.txt:." --add-data "Src/Bin/Linux:Bin/Linux"  "Src/Core/cli.py"
 
       - name: Upload artifact
         uses: actions/upload-artifact@v7
@@ -195,7 +195,7 @@ jobs:
 
       - name: Build with PyInstaller
         run: |
-          pyinstaller --noconfirm --onefile --console --strip --name "WorkshopDecompressor" --clean --optimize "2" --add-data "Src/build_commit.txt:." --add-data "Src/build_tools.txt:." --add-data "Src/Bin/Darwin:Bin/Darwin"  "Src/core/cli.py"
+          pyinstaller --noconfirm --onefile --console --strip --name "WorkshopDecompressor" --clean --optimize "2" --add-data "Src/build_commit.txt:." --add-data "Src/build_tools.txt:." --add-data "Src/Bin/Darwin:Bin/Darwin"  "Src/Core/cli.py"
 
       - name: Upload artifact
         uses: actions/upload-artifact@v7

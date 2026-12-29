@@ -11,7 +11,7 @@ from pathlib import Path
 from unittest import mock
 
 TEST_DIR = Path(__file__).resolve().parent
-CORE_DIR = TEST_DIR.parent / "core"
+CORE_DIR = TEST_DIR.parent / "Core"
 for path in (TEST_DIR, CORE_DIR):
     if str(path) not in sys.path:
         sys.path.insert(0, str(path))

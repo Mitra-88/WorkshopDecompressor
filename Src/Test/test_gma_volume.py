@@ -8,7 +8,7 @@ import unittest
 from pathlib import Path
 from time import perf_counter
 
-CORE_DIR = Path(__file__).resolve().parent.parent / "core"
+CORE_DIR = Path(__file__).resolve().parent.parent / "Core"
 TEST_DIR = Path(__file__).resolve().parent
 for path in (TEST_DIR, CORE_DIR):
     if str(path) not in sys.path:

@@ -8,7 +8,7 @@ import unittest
 from pathlib import Path
 
 TEST_DIR = Path(__file__).resolve().parent
-CORE_DIR = TEST_DIR.parent / "core"
+CORE_DIR = TEST_DIR.parent / "Core"
 for path in (TEST_DIR, CORE_DIR):
     if str(path) not in sys.path:
         sys.path.insert(0, str(path))
@@ -97,7 +97,7 @@ def _require_fixtures_and_core(testcase):
     if bench_fixtures is None:
         testcase.skipTest(f"bench_fixtures unavailable: {FIXTURES_IMPORT_ERROR}")
     if extract_addons is None or extract_archives is None:
-        testcase.skipTest(f"Src/core unavailable: {CORE_IMPORT_ERROR}")
+        testcase.skipTest(f"Src/Core unavailable: {CORE_IMPORT_ERROR}")
     if tiny_recipe is None or bundled_tools is None:
         testcase.skipTest(f"fixture helpers unavailable: {HELPER_IMPORT_ERROR}")
 
@@ -625,7 +625,7 @@ class VolumeOutputValidationTests(unittest.TestCase):
         if bench_fixtures is None:
             self.skipTest(f"bench_fixtures unavailable: {FIXTURES_IMPORT_ERROR}")
         if extract_addons is None:
-            self.skipTest(f"Src/core unavailable: {CORE_IMPORT_ERROR}")
+            self.skipTest(f"Src/Core unavailable: {CORE_IMPORT_ERROR}")
 
     def test_tiny_volume_pass_and_legacy_warning_enforcement(self):
         with tiny_recipe():

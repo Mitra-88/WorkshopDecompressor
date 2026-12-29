@@ -402,7 +402,7 @@ The user-facing entry point is `Src/Test/bench_concurrency.py`. Run it from the 
 | `--cases ID,ID,...` | Targeted comma-separated workload IDs. Rejects empty values, leading/trailing whitespace around the list or IDs, duplicate IDs, and unknown IDs before any fixture work. Mutually exclusive with `--profile`. |
 | `--repeats N` | Measured repetitions per workload, integer at least 1. Default: 1 for `--profile quick`, otherwise 5 (including targeted `--cases`). |
 | `--warmup N` | Unmeasured full passes over all selected workloads before measured samples, integer at least 0. Default: 0. Warm-up failure aborts with exit code 1. |
-| `--core-dir DIR` | Directory containing the core modules to benchmark. Default: `Src/core`. Another checkout's `Src/core` can be used for same-machine revision comparisons. The bundled tools still come from the current repository's `Src/Bin/<OS>`. |
+| `--core-dir DIR` | Directory containing the core modules to benchmark. Default: `Src/Core`. Another checkout's `Src/Core` can be used for same-machine revision comparisons. The bundled tools still come from the current repository's `Src/Bin/<OS>`. |
 | `--fixture-cache DIR` | Persistent fixture cache directory. Must resolve outside the repository. Created if missing and kept after the run. Default: ephemeral temporary cache removed at exit. |
 | `--keep-failed` | Keep temporary run directories for invalid samples and print the kept path for diagnosis. |
 | `--output FILE` | Write the run report JSON here. Parent directory must already exist and the target must not be a directory. The report is written even if samples end up invalid, followed by exit code 1. |
@@ -429,7 +429,7 @@ Exit codes:
 uv run --frozen python Src/Test/bench_concurrency.py --cases mix_4_0_2,mix_0_2_6 --repeats 3 --output dist/bench/mixes.json
 
 # Benchmark another core checkout with the current repository's bundled tools
-uv run --frozen python Src/Test/bench_concurrency.py --profile quick --core-dir ../other-checkout/Src/core --output dist/bench/other-core.json
+uv run --frozen python Src/Test/bench_concurrency.py --profile quick --core-dir ../other-checkout/Src/Core --output dist/bench/other-core.json
 
 # Controlled comparison with an explicit policy and local gate exit codes
 uv run --frozen python Src/Test/bench_concurrency.py --profile full --warmup 1 --repeats 5 --fixture-cache ../wd-bench-cache --compare baselines/windows-x64.json --policy baselines/strict-policy.json --fail-on-regression --output dist/bench/candidate.json --comparison-output dist/bench/comparison.json
@@ -563,7 +563,7 @@ Use this checklist for a timing run whose numbers you intend to keep:
 2. **Check out the code.** Prefer a clean checkout so `application_identity.dirty` is `false`. Confirm `git rev-parse` and the application identity in the report.
 3. **Free disk and choose an external cache.** The cache must be outside the repository. Reusing a validated `--fixture-cache` saves fixture build time, but the harness still verifies checksums and toolchain identity and copies fresh inputs per sample.
 4. **Match the protocol.** Use the same profile or explicit `--cases` list, the same `--warmup`, the same `--repeats`, the same timeout and harness version, and the same policy. The compatibility check enforces protocol settings; do not edit a baseline to bypass a mismatch.
-5. **Run the baseline and candidate under the same conditions.** On one machine, run the baseline revision and candidate revision back to back in the same quiet session when possible. Use `--core-dir` to point at another checkout's `Src/core` while keeping the current repository's bundled tools. Remember that tool hashes and versions are hard compatibility fields.
+5. **Run the baseline and candidate under the same conditions.** On one machine, run the baseline revision and candidate revision back to back in the same quiet session when possible. Use `--core-dir` to point at another checkout's `Src/Core` while keeping the current repository's bundled tools. Remember that tool hashes and versions are hard compatibility fields.
 6. **Run full, not quick, for baselines.** Default quick has one sample and is insufficient under the default policy. Full defaults to five repeats across all sixteen workloads. Use `--warmup 1` only if both sides use it.
 7. **Inspect before deciding.** Check `compatibility`, `totals`, invalid samples, `missing_metrics`, `relative_variation`/MAD, scheduling jitter, and the raw sample rows. A regression flag with high variation is a reason to rerun, not proof. A baseline update is a separate explicit action.
 8. **Keep artifacts clean.** Reports go under ignored `dist/bench/` if not intentionally tracked. Bootstrap and temporary directories stay outside the repository and are removed automatically unless `--keep-failed` or `--fixture-cache` keeps them. Use repo-relative paths in any tracked baseline and verify it contains no absolute user paths, usernames, or hostnames.

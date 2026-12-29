@@ -855,7 +855,7 @@ def main(argv=None):
     parser.add_argument("--warmup", type=int, default=0, help="unmeasured warm-up runs")
     parser.add_argument(
         "--core-dir",
-        default=str(PROJECT / "Src" / "core"),
+        default=str(PROJECT / "Src" / "Core"),
         help="directory containing the core modules to benchmark",
     )
     parser.add_argument(

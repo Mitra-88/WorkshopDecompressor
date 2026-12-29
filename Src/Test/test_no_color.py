@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-CORE_DIR = Path(__file__).resolve().parent.parent / "core"
+CORE_DIR = Path(__file__).resolve().parent.parent / "Core"
 sys.path.insert(0, str(CORE_DIR))
 
 import ui

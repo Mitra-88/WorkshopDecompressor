@@ -7,7 +7,7 @@ Workshop Decompressor: Python CLI (3.15, uv-managed, Rich UI) that unpacks Garry
 | Task | Command |
 |------|---------|
 | Install | `uv python install 3.15` then `uv sync --frozen` |
-| Run CLI (CWD = folder to extract, never the repo root) | `uv run python Src/core/cli.py` |
+| Run CLI (CWD = folder to extract, never the repo root) | `uv run python Src/Core/cli.py` |
 | Fast test subset (what CI runs) | `uv run python -m unittest discover -s Src/Test -p test_sevenzip_detection.py -v` |
 | Full suite (writes ~1 GB to temp) | `uv run python -m unittest discover -s Src/Test -v` |
 | Volume fixtures only | `uv run python Src/Test/test_gma_volume.py --generate-only` |
@@ -17,9 +17,9 @@ Workshop Decompressor: Python CLI (3.15, uv-managed, Rich UI) that unpacks Garry
 
 ## Layout
 
-- `Src/core/cli.py`: entry point, menu loop, per-choice crash guard.
-- `Src/core/extract_addons.py`, `extract_archives.py`: the two pipelines (scan, pool, Leftover, summary). `utils.py`: 7-Zip runner, `unique_name`, CPU budget and stage planning, version identity. `get_executable.py`: tool discovery, self-repair, CPU smoke test. `ui.py`: Rich theme, logging, prompts (the only module talking to the terminal). `update_check.py`: background GitHub release check.
-- `Src/core` is not a package: modules import each other flat (`import ui`); tests prepend `Src/core` to `sys.path`. Do not convert it.
+- `Src/Core/cli.py`: entry point, menu loop, per-choice crash guard.
+- `Src/Core/extract_addons.py`, `extract_archives.py`: the two pipelines (scan, pool, Leftover, summary). `utils.py`: 7-Zip runner, `unique_name`, CPU budget and stage planning, version identity. `get_executable.py`: tool discovery, self-repair, CPU smoke test. `ui.py`: Rich theme, logging, prompts (the only module talking to the terminal). `update_check.py`: background GitHub release check.
+- `Src/Core` is not a package: modules import each other flat (`import ui`); tests prepend `Src/Core` to `sys.path`. Do not convert it.
 - `Src/Test/`: `unittest` suite plus binary fixtures (`Modern-Addon.gma`, `Legacy-Addon.bin`, `Sample.*`).
 - `Src/Bin/<Windows|Linux|Darwin>/`: prebuilt `7zz`/`fastgmad` and licenses, bundled into the executable and used directly in dev runs.
 
@@ -48,7 +48,7 @@ Workshop Decompressor: Python CLI (3.15, uv-managed, Rich UI) that unpacks Garry
 - Concurrency: `available_cpus()` = min(`process_cpu_count()`, Windows process CPU count), fallback 2; `cpu_budget()` = max(1, cpus - 2). Windows count uses `GetProcessGroupAffinity`: one group uses `GetProcessAffinityMask` bits, multiple groups sum `GetActiveProcessorCount(group)` (CPU Sets are soft, not used). `archive_thread_cap()` gives `.7z`/`.xz`/`.tar.xz` no cap (budget), `.bz2`/`.tar.bz2` cap 2, everything else 1. `plan_extraction()` builds sequential waves: BZip2 waves use `clamp(budget // m, 1, 2)` threads and fill spare slots with 2-thread wide archives then 1-thread plain files; mixed wide waves pair two archives at `(budget - 2) // 2` threads plus plain files; lone wide with plain uses `budget - 2` threads plus plain; pure wide keeps even split (`3,3,2,2` at budget 10); leftover plain files use one pool of `min(MAX_WORKERS, budget, files)` workers. Waves run sequentially, so active child thread slots never exceed the budget. fastgmad always gets `-max-io-threads 1`; 7zz gets `-mmt{slots}` (inner tar pass 1).
 - Tools need x86-64-v3/AVX2 (Apple Silicon on macOS). `_startup_failure` is the only CPU check (`--help` exit 0 or any output means it runs); its reason is a hint, not proof. Self-repair installs into `Bin/<OS>` beside the exe (`Src/Bin/<OS>` in dev), which wins lookup over the embedded copy.
 - Update check runs only when stdout is a TTY and `WORKSHOP_DECOMPRESSOR_NO_UPDATE_CHECK` is unset; state is cached per user in `WorkshopDecompressor/update-check.json`.
-- Version `2.9.0` must match in `Src/core/utils.py` `APP_VERSION`, `version.txt` (4-part) and `pyproject.toml`. Frozen builds read `build_commit.txt` and `build_tools.txt` from `_MEIPASS` (gitignored, CI-generated); unknown values print `release`/`dev`/`N/A`, never a guess.
+- Version `2.9.0` must match in `Src/Core/utils.py` `APP_VERSION`, `version.txt` (4-part) and `pyproject.toml`. Frozen builds read `build_commit.txt` and `build_tools.txt` from `_MEIPASS` (gitignored, CI-generated); unknown values print `release`/`dev`/`N/A`, never a guess.
 - PyInstaller `--add-data` separator is `:` except on Windows, where CI passes `;`; a missing source aborts the build. Each one-file executable embeds only its own OS binary pair.
 
 ## Gotchas & quirks
