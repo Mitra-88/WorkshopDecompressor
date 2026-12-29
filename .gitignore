@@ -204,3 +204,5 @@ pyrightconfig.json
 
 build_commit.txt
 build_tools.txt
+graphify-out
+.memsearch

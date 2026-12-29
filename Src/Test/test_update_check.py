@@ -26,13 +26,22 @@ class UpdateCheckTests(unittest.TestCase):
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def test_version_compare_is_numeric(self):
-        self.assertEqual(update_check._parse_version("v2.10.0"), (2, 10, 0))
+        self.assertEqual(update_check._parse_version("v2.10.0"), (2, 10))
         self.assertGreater(
             update_check._parse_version("v2.10.0"),
             update_check._parse_version("v2.9.0"),
         )
+        self.assertEqual(
+            update_check._parse_version("v2.9.0.0"),
+            update_check._parse_version("2.9.0"),
+        )
+        self.assertEqual(
+            update_check._parse_version("V2.9.0"),
+            update_check._parse_version("v2.9.0"),
+        )
         self.assertIsNone(update_check._parse_version("v2.9.0-beta"))
         self.assertIsNone(update_check._parse_version("release"))
+        self.assertIsNone(update_check._parse_version(None))
 
     def test_check_notifies_on_newer_version(self):
         state = self.tmp / "state"
@@ -45,18 +54,20 @@ class UpdateCheckTests(unittest.TestCase):
         )
         try:
             update_check._check()
+            self.assertFalse((state / "update-check.json").exists())
+            notice = update_check.take_notice()
+            self.assertIsNone(update_check.take_notice())
         finally:
             update_check._state_path = original_state
             update_check._latest_release = original_release
 
         self.assertEqual(
-            update_check.take_notice(),
+            notice,
             (
                 "v99.0.0",
                 "https://github.com/Mitra-88/WorkshopDecompressor/releases/tag/v99.0.0",
             ),
         )
-        self.assertIsNone(update_check.take_notice())
         self.assertEqual(
             json.loads((state / "update-check.json").read_text())["last_notified"],
             "v99.0.0",
@@ -149,13 +160,54 @@ class UpdateCheckTests(unittest.TestCase):
         thread.assert_not_called()
 
     def test_start_skipped_when_opt_out_set(self):
+        fake_stdout = mock.Mock()
+        fake_stdout.isatty.return_value = True
         with (
             mock.patch.dict(os.environ, {update_check.OPT_OUT_ENV: "1"}),
             mock.patch.object(update_check.threading, "Thread") as thread,
+            mock.patch.object(sys, "stdout", fake_stdout),
         ):
             update_check.start()
 
         thread.assert_not_called()
+
+    def test_start_runs_when_opt_out_is_zero(self):
+        fake_stdout = mock.Mock()
+        fake_stdout.isatty.return_value = True
+        with (
+            mock.patch.dict(os.environ, {update_check.OPT_OUT_ENV: "0"}),
+            mock.patch.object(update_check.threading, "Thread") as thread,
+            mock.patch.object(sys, "stdout", fake_stdout),
+        ):
+            update_check.start()
+
+        thread.assert_called_once()
+
+    def test_malformed_release_shapes_are_ignored(self):
+        original_open = update_check.urllib.request.urlopen
+        try:
+            for body in (b"[]", b"null", b'"text"', b"42"):
+                with self.subTest(body=body):
+                    update_check.urllib.request.urlopen = (
+                        lambda request, timeout, body=body: io.BytesIO(body)
+                    )
+                    self.assertIsNone(update_check._latest_release())
+        finally:
+            update_check.urllib.request.urlopen = original_open
+
+    def test_malformed_state_file_is_ignored(self):
+        state = self.tmp / "state"
+        state.mkdir()
+        path = state / "update-check.json"
+        original_state = update_check._state_path
+        update_check._state_path = lambda: path
+        try:
+            for body in ("[]", "null", '"text"', "123"):
+                with self.subTest(body=body):
+                    path.write_text(body, encoding="utf-8")
+                    self.assertIsNone(update_check._read_last_notified())
+        finally:
+            update_check._state_path = original_state
 
     def test_start_runs_thread_in_tty(self):
         fake_stdout = mock.Mock()

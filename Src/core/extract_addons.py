@@ -1,20 +1,25 @@
 import json
 import logging
+import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import nullcontext
-from functools import cache
 from os import sep
 from pathlib import Path
 from shutil import move
-from subprocess import run
+from subprocess import DEVNULL, TimeoutExpired
 from time import time
 
 import ui
 from get_executable import ensure_executable_paths
 from utils import (
-    excluded_directories,
-    extraction_workers,
+    available_cpus,
+    cancel_running_processes,
+    cpu_budget,
+    existing_empty_directories,
     format_time,
+    is_excluded_directory,
+    log_extraction_plan,
+    plan_extraction,
     plural,
     record_failure,
     remove_empty_directories,
@@ -23,11 +28,11 @@ from utils import (
     strict_enabled,
     unique_name,
 )
+from utils import run_tracked as run
 
 logger = logging.getLogger("workshop.addons")
 
 MAX_WORKERS = 16
-workers = extraction_workers(MAX_WORKERS)
 
 ADDON_WARNING_LINES = (
     "Please close ALL programs using:",
@@ -70,7 +75,7 @@ def find_files_with_extension(extension, start_dir="."):
     files = []
 
     for root, dirnames, filenames in Path(start_dir).walk():
-        dirnames[:] = [d for d in dirnames if d not in excluded_directories]
+        dirnames[:] = [d for d in dirnames if not is_excluded_directory(d)]
         files.extend(
             root / filename
             for filename in filenames
@@ -80,27 +85,55 @@ def find_files_with_extension(extension, start_dir="."):
     return files
 
 
-def add_extension_to_files_without_format(start_dir="."):
+def _is_gma_file(path):
+    try:
+        with open(path, "rb") as file:
+            return file.read(4) == b"GMAD"
+    except OSError:
+        return False
+
+
+def add_extension_to_files_without_format(start_dir=".", failures=None):
     renamed = 0
 
     for root, dirnames, filenames in Path(start_dir).walk():
-        dirnames[:] = [d for d in dirnames if d not in excluded_directories]
+        dirnames[:] = [
+            d
+            for d in dirnames
+            if not d.startswith(".") and not is_excluded_directory(d)
+        ]
 
         for filename in filenames:
-            if "." in filename or filename == "WorkshopDecompressor":
+            if (
+                filename.startswith(".")
+                or "." in filename
+                or filename == "WorkshopDecompressor"
+            ):
                 continue
 
             src = root / filename
+            if not src.is_file() or not _is_gma_file(src):
+                continue
+
+            target = src.with_suffix(".gma")
+            if target.exists():
+                error = f"Could not rename {filename}: {target.name} already exists."
+                logger.error(error)
+                if failures is not None:
+                    failures.append({"file": src, "success": False, "error": error})
+                continue
 
             try:
-                src.rename(src.with_suffix(".gma"))
+                src.rename(target)
                 renamed += 1
             except OSError as exc:
-                logger.error(
-                    "Could not rename %s. Check that the file is not open or locked. Reason: %s",
-                    filename,
-                    exc,
+                error = (
+                    f"Could not rename {filename}. Check that the file is not "
+                    f"open or locked. Reason: {exc}"
                 )
+                logger.error(error)
+                if failures is not None:
+                    failures.append({"file": src, "success": False, "error": error})
 
     return renamed
 
@@ -118,7 +151,8 @@ def _read_fastgmad_summary(stdout):
         return None
 
     if not all(
-        isinstance(summary.get(field), int) for field in _FASTMAD_SUMMARY_FIELDS
+        isinstance(summary.get(field), int) and not isinstance(summary.get(field), bool)
+        for field in _FASTMAD_SUMMARY_FIELDS
     ):
         return None
 
@@ -138,8 +172,16 @@ def _summary_warning(summary):
     )
 
 
-@cache
+_STRICT_PROBE_TIMEOUT = 10
+_strict_probe_cache = {}
+_strict_probe_lock = threading.Lock()
+
+
 def _strict_supported(fastgmad_path):
+    with _strict_probe_lock:
+        if fastgmad_path in _strict_probe_cache:
+            return _strict_probe_cache[fastgmad_path]
+
     try:
         result = run(
             [fastgmad_path],
@@ -147,18 +189,26 @@ def _strict_supported(fastgmad_path):
             text=True,
             errors="replace",
             check=False,
+            stdin=DEVNULL,
+            timeout=_STRICT_PROBE_TIMEOUT,
         )
-    except OSError:
+    except TimeoutExpired, OSError:
         return False
 
-    return "--strict" in result.stderr
+    supported = "--strict" in result.stderr
+    with _strict_probe_lock:
+        _strict_probe_cache[fastgmad_path] = supported
+    return supported
 
 
 def _fastgmad_reason(stderr, returncode):
-    first = next((line.strip() for line in stderr.splitlines() if line.strip()), "")
-
-    if not first:
+    lines = [line.strip() for line in stderr.splitlines() if line.strip()]
+    if not lines:
         return f"it exited with code {returncode}"
+
+    first = next((line for line in lines if line.startswith("E")), None)
+    if first is None:
+        first = next((line for line in lines if line.startswith("W")), lines[0])
 
     if len(first) > 1 and first[0] in ("E", "W"):
         first = first[1:]
@@ -210,6 +260,13 @@ def extract_bin_file(bin_file, seven_zip_path):
             error=f"Could not run 7-Zip ({exc}). Check that the executable exists and is not blocked.",
             partial=extract_dir,
         )
+    except Exception as exc:  # noqa: BLE001
+        return _outcome(
+            bin_file,
+            False,
+            error=f"Unexpected problem extracting this file: {exc}",
+            partial=extract_dir,
+        )
 
 
 def extract_gma_file(gma_file, fastgmad_path):
@@ -225,10 +282,18 @@ def extract_gma_file(gma_file, fastgmad_path):
         if strict_enabled() and _strict_supported(fastgmad_path):
             command.append("--strict")
 
-        command += ["-file", str(gma_file), "-out", str(addon_dir)]
+        command += [
+            "-max-io-threads",
+            "1",
+            "-file",
+            str(gma_file),
+            "-out",
+            str(addon_dir),
+        ]
 
         result = run(
             command,
+            stdin=DEVNULL,
             capture_output=True,
             text=True,
             errors="replace",
@@ -277,9 +342,16 @@ def extract_gma_file(gma_file, fastgmad_path):
             error=f"Could not run fastgmad ({exc}). Check that the executable exists and is not blocked.",
             partial=addon_dir,
         )
+    except Exception as exc:  # noqa: BLE001
+        return _outcome(
+            gma_file,
+            False,
+            error=f"Unexpected problem extracting this file: {exc}",
+            partial=addon_dir,
+        )
 
 
-def move_files_to_leftover(files, leftover_dir):
+def move_files_to_leftover(files, leftover_dir, failures=None):
     leftover = Path(leftover_dir)
     leftover.mkdir(parents=True, exist_ok=True)
 
@@ -298,17 +370,19 @@ def move_files_to_leftover(files, leftover_dir):
             move(file, dest)
             moved += 1
         except OSError as exc:
-            logger.error(
-                "Could not move %s. Check that the file is not open and you have permission. Reason: %s",
-                file.name,
-                exc,
+            error = (
+                f"Could not move {file.name}. Check that the file is not open "
+                f"and you have permission. Reason: {exc}"
             )
+            logger.error(error)
+            if failures is not None:
+                failures.append({"file": file, "success": False, "error": error})
 
     return moved
 
 
 def _process_parallel(
-    files,
+    plan,
     stage,
     description,
     worker,
@@ -319,46 +393,61 @@ def _process_parallel(
     processed = 0
     failures = []
     warnings = []
+    total = sum(len(batch) for batch in plan.batches) + len(plan.plain)
+    runs = [
+        (len(batch), [(file, tool_path) for file, _threads in batch])
+        for batch in plan.batches
+    ]
+    if plan.plain:
+        runs.append((plan.workers, [(file, tool_path) for file in plan.plain]))
 
-    with (
-        progress_factory(stage, description, len(files)) as advance,
-        ThreadPoolExecutor(max_workers=workers) as executor,
-    ):
-        futures = {executor.submit(worker, file, tool_path): file for file in files}
-
-        try:
-            for future in as_completed(futures):
-                source = futures[future]
+    with progress_factory(stage, description, total) as advance:
+        for workers_allowed, tasks in runs:
+            executor = ThreadPoolExecutor(max_workers=workers_allowed)
+            aborted = False
+            try:
+                futures = {executor.submit(worker, *args): args[0] for args in tasks}
 
                 try:
-                    outcome = future.result()
-                except Exception as exc:  # noqa: BLE001
-                    outcome = _outcome(
-                        Path(source),
-                        False,
-                        error=f"Unexpected problem while extracting: {exc}",
-                    )
-                    logger.debug("%s extraction exception: %s", debug_label, exc)
+                    for future in as_completed(futures):
+                        source = futures[future]
 
-                processed += 1
+                        try:
+                            outcome = future.result()
+                        except Exception as exc:  # noqa: BLE001
+                            outcome = _outcome(
+                                Path(source),
+                                False,
+                                error=f"Unexpected problem while extracting: {exc}",
+                            )
+                            logger.debug(
+                                "%s extraction exception: %s", debug_label, exc
+                            )
 
-                if not outcome["success"]:
-                    failures.append(outcome)
-                    _log_extraction_failure(outcome)
-                    record_failure(
-                        outcome["file"],
-                        outcome.get("partial"),
-                        outcome.get("error") or "Unknown cause.",
-                    )
-                elif outcome.get("warning"):
-                    warnings.append(
-                        {"file": Path(source), "message": outcome["warning"]}
-                    )
+                        processed += 1
 
-                advance()
-        except KeyboardInterrupt:
-            executor.shutdown(wait=False, cancel_futures=True)
-            raise
+                        if not outcome["success"]:
+                            failures.append(outcome)
+                            _log_extraction_failure(outcome)
+                            record_failure(
+                                outcome["file"],
+                                outcome.get("partial"),
+                                outcome.get("error") or "Unknown cause.",
+                            )
+                        elif outcome.get("warning"):
+                            warnings.append(
+                                {"file": Path(source), "message": outcome["warning"]}
+                            )
+
+                        advance()
+                except KeyboardInterrupt:
+                    aborted = True
+                    cancel_running_processes()
+                    executor.shutdown(wait=False, cancel_futures=True)
+                    raise
+            finally:
+                if not aborted:
+                    executor.shutdown(wait=True)
 
     return processed, failures, warnings
 
@@ -371,6 +460,12 @@ def run_addon_extraction(exec_paths, progress_factory=None):
         raise RuntimeError("Missing required tool paths: " + ", ".join(missing_tools))
 
     start_time = time()
+    capacity = available_cpus()
+    budget = cpu_budget(capacity)
+    logger.debug(
+        "CPU capacity: %d logical CPUs, budget: %d thread slots", capacity, budget
+    )
+    preserved_dirs = existing_empty_directories(".")
 
     logger.info("[1/6] Preparing output folder...")
     try:
@@ -389,14 +484,18 @@ def run_addon_extraction(exec_paths, progress_factory=None):
     bin_warnings = []
 
     if bin_files:
+        bin_plan = plan_extraction(bin_files, MAX_WORKERS, budget)
+        log_extraction_plan(logger, ".bin stage", bin_plan, capacity, budget)
+        bin_workers = bin_plan.workers
         logger.info("Found %s", plural(len(bin_files), ".bin file"))
         logger.info(
             "[3/6] Extracting .bin files (%s, %d workers)...",
             plural(len(bin_files), "file"),
-            workers,
+            bin_workers,
         )
+        bin_started = time()
         bin_processed, bin_failures, bin_warnings = _process_parallel(
-            bin_files,
+            bin_plan,
             "bin",
             "Extracting .bin files",
             extract_bin_file,
@@ -404,16 +503,23 @@ def run_addon_extraction(exec_paths, progress_factory=None):
             progress_factory,
             "BIN",
         )
+        bin_elapsed = time() - bin_started
         logger.info(
             "Extracted %d of %s",
             bin_processed - len(bin_failures),
             plural(len(bin_files), ".bin file"),
         )
+        logger.debug(
+            ".bin stage finished in %.3fs (%.1f files/s)",
+            bin_elapsed,
+            bin_processed / bin_elapsed if bin_elapsed else 0.0,
+        )
     else:
         logger.info("Found 0 .bin files, skipping extraction")
 
     logger.info("[4/6] Fixing missing extensions...")
-    renamed_count = add_extension_to_files_without_format()
+    rename_failures = []
+    renamed_count = add_extension_to_files_without_format(failures=rename_failures)
 
     if renamed_count:
         logger.info("Fixed %s", plural(renamed_count, "file"))
@@ -426,14 +532,18 @@ def run_addon_extraction(exec_paths, progress_factory=None):
     gma_warnings = []
 
     if gma_files:
+        gma_plan = plan_extraction(gma_files, MAX_WORKERS, budget)
+        log_extraction_plan(logger, ".gma stage", gma_plan, capacity, budget)
+        gma_workers = gma_plan.workers
         logger.info("Found %s", plural(len(gma_files), ".gma file"))
         logger.info(
             "Extracting .gma files (%s, %d workers)...",
             plural(len(gma_files), "file"),
-            workers,
+            gma_workers,
         )
+        gma_started = time()
         gma_processed, gma_failures, gma_warnings = _process_parallel(
-            gma_files,
+            gma_plan,
             "gma",
             "Extracting .gma files",
             extract_gma_file,
@@ -441,21 +551,31 @@ def run_addon_extraction(exec_paths, progress_factory=None):
             progress_factory,
             "GMA",
         )
+        gma_elapsed = time() - gma_started
         logger.info(
             "Extracted %d of %s",
             gma_processed - len(gma_failures),
             plural(len(gma_files), ".gma file"),
         )
+        logger.debug(
+            ".gma stage finished in %.3fs (%.1f files/s)",
+            gma_elapsed,
+            gma_processed / gma_elapsed if gma_elapsed else 0.0,
+        )
     else:
         logger.info("Found 0 .gma files, skipping extraction")
 
     logger.info("[6/6] Moving processed files and cleaning up...")
-    failures = bin_failures + gma_failures
+    extraction_failures = bin_failures + gma_failures
     warnings = bin_warnings + gma_warnings
-    failed_sources = {outcome["file"] for outcome in failures}
+    failed_sources = {outcome["file"] for outcome in extraction_failures}
     succeeded = [file for file in bin_files + gma_files if file not in failed_sources]
-    moved_count = move_files_to_leftover(succeeded, Path("Leftover"))
-    cleaned_count = remove_empty_directories(".")
+    move_failures = []
+    moved_count = move_files_to_leftover(
+        succeeded, Path("Leftover"), failures=move_failures
+    )
+    failures = extraction_failures + rename_failures + move_failures
+    cleaned_count = remove_empty_directories(".", preserve=preserved_dirs)
 
     if cleaned_count:
         logger.info(
@@ -474,7 +594,10 @@ def run_addon_extraction(exec_paths, progress_factory=None):
         "renamed": renamed_count,
         "moved": moved_count,
         "directories_cleaned": cleaned_count,
-        "succeeded": bin_processed + gma_processed - len(warnings) - len(failures),
+        "succeeded": bin_processed
+        + gma_processed
+        - len(warnings)
+        - len(extraction_failures),
         "warned": len(warnings),
         "failed": len(failures),
         "warnings": warnings,
@@ -482,6 +605,10 @@ def run_addon_extraction(exec_paths, progress_factory=None):
     }
 
     logger.info("Addon extraction completed in %s", summary["elapsed"])
+    logger.debug(
+        "Addon throughput: %.1f files/s",
+        (bin_processed + gma_processed) / elapsed_time if elapsed_time else 0.0,
+    )
     return summary
 
 

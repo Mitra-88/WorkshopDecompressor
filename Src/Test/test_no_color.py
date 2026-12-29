@@ -16,7 +16,12 @@ from rich.text import Text
 class NoColorTests(unittest.TestCase):
     def test_no_color_env_strips_ansi_colors(self):
         with mock.patch.dict(os.environ, {"NO_COLOR": "1"}):
-            console = Console(file=io.StringIO(), force_terminal=True, theme=ui.THEME)
+            console = Console(
+                file=io.StringIO(),
+                force_terminal=True,
+                color_system="truecolor",
+                theme=ui.THEME,
+            )
             console.print(Text("plain text", style="red"))
 
         out = console.file.getvalue()
@@ -27,7 +32,12 @@ class NoColorTests(unittest.TestCase):
         env = {k: v for k, v in os.environ.items() if k != "NO_COLOR"}
 
         with mock.patch.dict(os.environ, env, clear=True):
-            console = Console(file=io.StringIO(), force_terminal=True, theme=ui.THEME)
+            console = Console(
+                file=io.StringIO(),
+                force_terminal=True,
+                color_system="truecolor",
+                theme=ui.THEME,
+            )
             console.print(Text("plain text", style="red"))
 
         self.assertIn("\x1b[", console.file.getvalue())

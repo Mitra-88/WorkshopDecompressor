@@ -23,6 +23,7 @@ from rich.prompt import Prompt
 from rich.table import Table
 from rich.text import Text
 from rich.theme import Theme
+from utils import env_flag
 
 THEME = Theme(
     {
@@ -86,11 +87,14 @@ class CleanRichHandler(RichHandler):
             self.handleError(record)
 
 
+DIAGNOSTICS_ENV = "WORKSHOP_DECOMPRESSOR_DIAGNOSTICS"
+
+
 def configure_logging():
     root = logging.getLogger()
     root.handlers.clear()
     root.addHandler(CleanRichHandler(console=console, markup=False, show_path=False))
-    root.setLevel(logging.INFO)
+    root.setLevel(logging.DEBUG if env_flag(DIAGNOSTICS_ENV) else logging.INFO)
     return logging.getLogger("workshop")
 
 
@@ -263,7 +267,7 @@ def render_help():
     )
     help_text.append("[2] Extract Archives: ", style="menu.label")
     help_text.append(
-        "unpacks .zip, .rar, .7z, .tar and .tar.gz/.xz/.bz2 files into a folder named after each archive, with the same 'Leftover' and 'Failed-Extracts' handling.\n"
+        "unpacks .zip, .rar, .7z, .tar, .tar.gz, .tar.xz, .tar.bz2, .xz and .bz2 files into a folder named after each archive, with the same 'Leftover' and 'Failed-Extracts' handling.\n"
     )
     help_text.append("[3] Help: ", style="menu.label")
     help_text.append("shows this guide.\n")
@@ -456,7 +460,7 @@ def _invalid_path_message(clean_path):
     return None
 
 
-def prompt_absolute_paths(missing_names):
+def prompt_absolute_paths(missing_names, validator=None):
     while True:
         answers = {}
 
@@ -467,6 +471,8 @@ def prompt_absolute_paths(missing_names):
                 raw_path = Prompt.ask(Text("Enter absolute path", style="prompt"))
                 clean_path = raw_path.strip().strip('"').strip("'")
                 error = _invalid_path_message(clean_path)
+                if error is None and validator is not None:
+                    error = validator(name, clean_path)
 
                 if error:
                     render_message(error, "error")
@@ -488,6 +494,7 @@ def prompt_absolute_paths(missing_names):
             Text("Are these correct? (y/n)", style="prompt"),
             choices=["y", "n"],
             default="y",
+            case_sensitive=False,
         ).lower()
 
         if response == "y":

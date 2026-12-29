@@ -1,62 +1,81 @@
-# Workshop Decompressor
+# Agent Instructions
 
-Cross-platform console tool that unpacks Garry's Mod `.gma` / `.bin` addons and common archives. Python only discovers files, runs the bundled `7zz` and `fastgmad` under a thread pool, and renders Rich UI. All extraction happens inside those binaries.
+Workshop Decompressor: Python CLI (3.15, uv-managed, Rich UI) that unpacks Garry's Mod addons (`.gma` via fastgmad, `.bin` via 7-Zip) and archives. Python only discovers files, runs the bundled `7zz` and `fastgmad` under a thread pool, and renders the UI; extraction happens inside those binaries. Shipped per OS as a PyInstaller one-file executable.
 
 ## Commands
+
 | Task | Command |
 |------|---------|
-| Sync environment | `uv sync --frozen` |
-| Run from source (cwd is the folder to extract into, never the repo root) | `.venv/Scripts/python.exe Src/core/cli.py` |
-| Full suite, writes ~1 GB to temp | `.venv/Scripts/python.exe -m unittest discover -s Src/Test -v` |
-| Fast subset, what CI runs | `.venv/Scripts/python.exe -m unittest discover -s Src/Test -p "test_sevenzip_detection.py" -v` |
-| Single test | append `-k test_name` to either command |
+| Install | `uv python install 3.15` then `uv sync --frozen` |
+| Run CLI (CWD = folder to extract, never the repo root) | `uv run python Src/core/cli.py` |
+| Fast test subset (what CI runs) | `uv run python -m unittest discover -s Src/Test -p test_sevenzip_detection.py -v` |
+| Full suite (writes ~1 GB to temp) | `uv run python -m unittest discover -s Src/Test -v` |
+| Volume fixtures only | `uv run python Src/Test/test_gma_volume.py --generate-only` |
 | Format, then lint | `uv run ruff format .` and `uv run ruff check .` |
-| Fake addons for manual testing (written to `dist/volume`) | `uv run python Src/Test/test_gma_volume.py --dist` |
+| Concurrency benchmark (Windows Job Object CPU/memory) | `uv run python Src/Test/bench_concurrency.py --cases volume,archive_multi_7z --repeats 5 --output results.json` |
 | Build | `BUILD.md`; `.github/workflows/build.yml` is the real source of truth |
 
 ## Layout
-- `Src/core/cli.py`: entrypoint, menu loop, per-choice crash guard.
-- `Src/core/extract_addons.py`, `extract_archives.py`: the two pipelines (scan, pool, Leftover, summary).
-- `Src/core/utils.py`: 7-Zip runner, `unique_name`, worker math, version identity.
-- `Src/core/get_executable.py`: tool discovery, self-repair, CPU smoke test.
-- `Src/core/ui.py`: the only module that talks to the terminal.
-- `Src/core` uses flat imports (`import ui`), not a package. Do not convert it.
-- Tests put `Src/core` on `sys.path` and import modules flat; fixtures are the sample archives in `Src/Test`.
+
+- `Src/core/cli.py`: entry point, menu loop, per-choice crash guard.
+- `Src/core/extract_addons.py`, `extract_archives.py`: the two pipelines (scan, pool, Leftover, summary). `utils.py`: 7-Zip runner, `unique_name`, CPU budget and stage planning, version identity. `get_executable.py`: tool discovery, self-repair, CPU smoke test. `ui.py`: Rich theme, logging, prompts (the only module talking to the terminal). `update_check.py`: background GitHub release check.
+- `Src/core` is not a package: modules import each other flat (`import ui`); tests prepend `Src/core` to `sys.path`. Do not convert it.
+- `Src/Test/`: `unittest` suite plus binary fixtures (`Modern-Addon.gma`, `Legacy-Addon.bin`, `Sample.*`).
+- `Src/Bin/<Windows|Linux|Darwin>/`: prebuilt `7zz`/`fastgmad` and licenses, bundled into the executable and used directly in dev runs.
+
+## Subprojects
+
+| Path | Role | Output |
+|------|------|--------|
+| `third_party/7zip` | fork of ip7z/7zip; fork changes only in `.github/` and `README.md` | `Src/Bin/<OS>/7zz[.exe]` |
+| `third_party/fastgmad` | Rust fork, the `.gma` extraction engine | `Src/Bin/<OS>/fastgmad[.exe]` |
+| `third_party/gmad` | original C++ gmad, reference only | not built or shipped |
+
+- `third_party/` is untracked here and is not a submodule: each subproject is an independent clone with its own `.git` and `AGENTS.md`. Read it before editing there, commit inside that repo, and never `git add` them to this repo.
+- Binaries in `Src/Bin`: `7zz` comes from the 7zip `nightly` release; fastgmad Windows/Linux hashes match the 0.8.0 build folder recorded in third_party/fastgmad RESUME (code at `5cbec78`, crates 0.7.0), Darwin is an older build with unknown provenance and no `--strict`. Replace only as whole per-OS pairs; never hand-edit.
 
 ## Behaviour that is easy to break
-- A 7-Zip pass is only benign at exit 0, exit 1, or exit 2 whose lines all carry the legacy `.bin` substring "There are some data after the end of the payload data". Any other nonzero code, including exit 2 with empty stderr, is a failure even when partial files landed.
-- Compound archives (`.tar.gz`, `.tar.xz`, `.tar.bz2`) and plain `.tar` are judged by the tar itself: `_tar_is_complete` walks the headers, requires every declared byte and checks extracted sizes. Complete plus a nonzero 7-Zip code is success with a warning (cut at the end or checksum mismatch); incomplete is failure.
-- `.zip` is judged from its local headers, not the central directory: stored and deflated entries (including deflated data descriptors) must match CRC32 and size, and each output file must have its declared size. Complete plus a nonzero 7-Zip code is a warning; the first cut or CRC-mismatched entry fails the archive and is named in the reason. Encrypted, ZIP64, unsupported methods and prefixed/SFX zips are unverifiable and fall back to the 7-Zip verdict, where a cut stays a failure.
-- `.tar.gz`, `.xz` and `.bz2` yield one inner `.tar`: second 7-Zip pass, then delete it only when the tar verified complete.
-- Walkers prune `excluded_directories` in place (`Bin`, `Leftover`, `_internal`, `Extracted-Addons`, `Failed-Extracts`), or the tool eats its own output and retries failures forever.
-- A failure moves the source and any non-empty partial output to `Failed-Extracts` beside the source and appends `extraction-errors.log` there (time, file, reason). Nothing is deleted, and `Extracted-Bin` failures land inside `Extracted-Bin/Failed-Extracts`, which the scan prunes.
-- Only successful sources move to `Leftover`; warnings count as successful unless strict mode is on.
-- fastgmad status line: `v` 1 and all five fields (`entries`, `bad_names`, `crc_checked`, `crc_mismatch`) required. Only `crc_mismatch` changes the outcome: 0 is success, above 0 is a warning. A missing, partial or unparsable line means an old binary: trust the exit code and warn that checksums were not verified.
-- `--strict` is passed only when the binary advertises it (old binaries exit 2 on the flag). Strict mode turns every app-side warning into a failure.
-- `_sevenzip_pass` passes `stdin=DEVNULL`; without it 7-Zip waits for a password on encrypted archives.
-- Parallel output names must come from `unique_name`; it reserves candidates under a lock.
-- Bundled tools need x86-64-v3 (AVX2). `_startup_failure` is the only CPU check: `--help` with exit 0 or any output means the tool runs, so its reason is a hint, not proof.
-- Self-repair installs into `Bin/<OS>` beside the exe (`Src/Bin/<OS>` in dev), never into `_MEIPASS`; that directory wins lookup over the embedded copy.
-- `APP_VERSION` in `utils.py` must match `version.txt` and the `pyproject.toml` version.
-- Frozen builds read `build_commit.txt` and `build_tools.txt` from `_MEIPASS`. Both are gitignored and CI-generated, and an unknown version prints `N/A`, never a guess.
 
-## Packaging
-- `--add-data` separator is `:` except on Windows, where CI passes `;`; a missing source path aborts the build.
-- Onefile per OS, each embedding only its own `Src/Bin/<OS>` pair. PyInstaller drops exec bits and macOS quarantine xattrs there, so `prepare_executables` reapplies them every launch.
+- 7-Zip pass benign outcomes: exit 0; exit 1 with non-empty stderr; exit 2 whose non-header stderr lines all contain the legacy `.bin` substring "There are some data after the end of the payload data". Any nonzero exit with empty stderr is fatal.
+- `.tar` / `.tar.*`: `_tar_is_complete` walks tar headers, requires every declared byte and matching extracted sizes; complete plus a nonzero 7-Zip code is a warning, incomplete is failure. A single inner `.tar` gets a second 7-Zip pass and is deleted only when verified.
+- `.zip`: judged from local headers, not the central directory (stored/deflated incl. data descriptors, CRC32, declared and extracted sizes). Complete plus a nonzero code is a warning; the first cut or mismatched entry fails and is named. Encrypted, ZIP64, unsupported methods and prefixed/SFX zips fall back to the 7-Zip verdict, where a cut stays a failure.
+- Walkers prune `excluded_directories` (`Bin`, `Leftover`, `_internal`, `Extracted-Addons`, `Failed-Extracts`); without this the tool rescans its own output.
+- Failure moves source and non-empty partial output to `Failed-Extracts` beside the source and appends `extraction-errors.log` (time, file, reason); nothing is deleted. Only successful sources (warnings included unless strict mode) move to `Leftover`.
+- fastgmad status line: `v` 1 and all four fields (`entries`, `bad_names`, `crc_checked`, `crc_mismatch`) required; only `crc_mismatch > 0` makes a warning. A missing, partial or unparsable line means an old binary: trust the exit code and warn that checksums were not verified.
+- `--strict` is passed only when the binary advertises it; strict mode turns every app-side warning into a failure.
+- `_sevenzip_pass` uses `stdin=DEVNULL` (else 7-Zip waits for a password). Parallel output names must come from `unique_name` (locked reservation).
+- Concurrency: `available_cpus()` = min(`process_cpu_count()`, Windows process CPU count), fallback 2; `cpu_budget()` = max(1, cpus - 2). Windows count uses `GetProcessGroupAffinity`: one group uses `GetProcessAffinityMask` bits, multiple groups sum `GetActiveProcessorCount(group)` (CPU Sets are soft, not used). `archive_thread_cap()` gives `.7z`/`.xz`/`.tar.xz` no cap (budget), `.bz2`/`.tar.bz2` cap 2, everything else 1. `plan_extraction()` builds sequential waves: BZip2 waves use `clamp(budget // m, 1, 2)` threads and fill spare slots with 2-thread wide archives then 1-thread plain files; mixed wide waves pair two archives at `(budget - 2) // 2` threads plus plain files; lone wide with plain uses `budget - 2` threads plus plain; pure wide keeps even split (`3,3,2,2` at budget 10); leftover plain files use one pool of `min(MAX_WORKERS, budget, files)` workers. Waves run sequentially, so active child thread slots never exceed the budget. fastgmad always gets `-max-io-threads 1`; 7zz gets `-mmt{slots}` (inner tar pass 1).
+- Tools need x86-64-v3/AVX2 (Apple Silicon on macOS). `_startup_failure` is the only CPU check (`--help` exit 0 or any output means it runs); its reason is a hint, not proof. Self-repair installs into `Bin/<OS>` beside the exe (`Src/Bin/<OS>` in dev), which wins lookup over the embedded copy.
+- Update check runs only when stdout is a TTY and `WORKSHOP_DECOMPRESSOR_NO_UPDATE_CHECK` is unset; state is cached per user in `WorkshopDecompressor/update-check.json`.
+- Version `2.9.0` must match in `Src/core/utils.py` `APP_VERSION`, `version.txt` (4-part) and `pyproject.toml`. Frozen builds read `build_commit.txt` and `build_tools.txt` from `_MEIPASS` (gitignored, CI-generated); unknown values print `release`/`dev`/`N/A`, never a guess.
+- PyInstaller `--add-data` separator is `:` except on Windows, where CI passes `;`; a missing source aborts the build. Each one-file executable embeds only its own OS binary pair.
+
+## Gotchas & quirks
+
+- `add_extension_to_files_without_format()` renames every dotless file in the CWD (except `WorkshopDecompressor`) to `.gma`, and extraction scans the CWD recursively. Never run it in the repo.
+- `app_version`, `build_date` and `tool_versions` are computed at import time; patch the owning module's attribute in tests. Worker counts are planned per stage, not at import.
+- Windows `os.process_cpu_count()` is an alias of `os.cpu_count()` (`Lib/os.py`), so it ignores affinity there; `utils._windows_affinity_cpus()` covers that and `_windows_affinity_cpus`/`process_cpu_count` are patched in tests. On more than 64 logical CPUs, `GetProcessAffinityMask` only covers the primary group, so multi-group processes sum `GetActiveProcessorCount` over their `GetProcessGroupAffinity` groups.
+- Set `WORKSHOP_DECOMPRESSOR_DIAGNOSTICS=1` to log DEBUG capacity, budget, per-file thread allocation, stage times and throughput; off by default.
+- `test_gma_volume.py` writes ~1 GB (60 `.gma` + 15 `.bin`), extracts with `Src/Bin/<platform.system()>` tools, and is the slow test; `--dist` runs it and leaves files in `dist/volume`, `--generate-only` skips extraction.
+- Tool recovery (`get_executable.py`) takes the single asset on the `Mitra-88/7zip` or `Mitra-88/fastgmad` `nightly` release whose name contains `windows`, `linux` or `macos`, verifies the GitHub `digest` and `size`, smoke-tests with `--help`, and removes failures. Asset renames in either fork break it.
+- Root repo: `origin` is `Mitra-88/WorkshopDecompressor`. `master` is the release branch; the current `safe-extraction-testing` branch is a feature branch pending owner review, so do not merge it into `master` unasked.
+- `.gitignore` covers `build_commit.txt`, `build_tools.txt`, `.venv`, `dist/` and `graphify-out`; `uv.lock` changes only through uv. `third_party/` is deliberately untracked.
+- `.gitattributes` enforces LF; `Src/Bin/**`, images and archive fixtures are binary.
 
 ## Edit rules
+
 - Build only what the task needs: no abstraction, options, or "for later" code.
 - Names carry the meaning; rationale belongs in this file, not inline comments (only `shortcut:` markers).
-- No em dashes, anywhere.
-- Profile with `test_gma_volume.py` before optimizing.
-- Keep the `except Exception  # noqa: BLE001` boundaries and the `except A, B:` form (PEP 758, Python 3.14+ syntax that ruff normalizes).
-- `uv.lock` changes only through uv; `Src/Bin/**` changes only as whole per-OS pairs.
-- Conventional Commits, work on `master`, no AI attribution byline.
+- Never use em dashes in files, messages or commits.
+- Keep the `except Exception  # noqa: BLE001` boundaries and the `except A, B:` form (PEP 758; ruff normalizes it).
+- Conventional Commits; no AI attribution byline.
+- Profile with `test_gma_volume.py` or `bench_concurrency.py` before optimizing.
 
-## References
+## External References
+
 | Need | File |
 |------|------|
-| Machine-wide tooling (uv, rtk, headroom, doc mirrors) | `C:\Users\NotNullBeyond\.config\opencode\AGENTS.md` |
-| Build steps and per-OS PyInstaller lines | `BUILD.md` |
-| Release history | `CHANGELOG.md` |
+| Per-OS build steps | `BUILD.md` |
 | User-facing behavior | `README.md` |
+| CI build/test matrix | `.github/workflows/build.yml` |
+| Bundled tool version list | `.github/scripts/freeze_tool_versions.py` |

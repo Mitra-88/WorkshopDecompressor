@@ -1,7 +1,6 @@
-import lzma
 import os
 import platform
-import random
+import re
 import shutil
 import sys
 import tempfile
@@ -10,20 +9,23 @@ from pathlib import Path
 from time import perf_counter
 
 CORE_DIR = Path(__file__).resolve().parent.parent / "core"
-sys.path.insert(0, str(CORE_DIR))
+TEST_DIR = Path(__file__).resolve().parent
+for path in (TEST_DIR, CORE_DIR):
+    if str(path) not in sys.path:
+        sys.path.insert(0, str(path))
 
+import bench_fixtures
 import extract_addons
 
-TEST_DIR = Path(__file__).resolve().parent
 SYSTEM = platform.system()
 BIN_DIR = TEST_DIR.parent.parent / "Src" / "Bin" / SYSTEM
 EXE_SUFFIX = ".exe" if SYSTEM == "Windows" else ""
 
-TOTAL_GMAS = 60
-TOTAL_BINS = 15
-MIN_SIZE = 400 * 1024
-MAX_SIZE = 60 * 1024 * 1024
-SEED = 20260924
+TOTAL_GMAS = bench_fixtures.VOLUME_TOTAL_GMAS
+TOTAL_BINS = bench_fixtures.VOLUME_TOTAL_BINS
+MIN_SIZE = bench_fixtures.VOLUME_MIN_SIZE
+MAX_SIZE = bench_fixtures.VOLUME_MAX_SIZE
+SEED = bench_fixtures.VOLUME_SEED
 WRITE_CHUNK = 1024 * 1024
 DIST_MODE = (
     "--dist" in sys.argv or os.environ.get("WD_VOLUME_TARGET", "").lower() == "dist"
@@ -33,34 +35,18 @@ REPO_ROOT = TEST_DIR.parent.parent
 
 
 def build_gma(entry_name, entry_size):
-    header = bytearray()
-    header += b"GMAD"
-    header += bytes([3])
-    header += (0).to_bytes(8, "little")
-    header += (0).to_bytes(8, "little")
-    header += b"\x00"
-    header += b"Volume Test Addon\x00"
-    header += b"{}\x00"
-    header += b"tester\x00"
-    header += (1).to_bytes(4, "little")
-    header += (1).to_bytes(4, "little")
-    header += entry_name.encode() + b"\x00"
-    header += entry_size.to_bytes(8, "little")
-    header += (0).to_bytes(4, "little")
-    header += (0).to_bytes(4, "little")
-    return bytes(header)
+    return bench_fixtures.build_legacy_gma_bytes(entry_name, entry_size)
 
 
-def write_gma(path, entry_name, entry_size, rng):
-    with open(path, "wb") as f:
-        f.write(build_gma(entry_name, entry_size))
-        f.write(os.urandom(min(entry_size, 64 * 1024)))
-        remaining = entry_size - min(entry_size, 64 * 1024)
-        chunk = b"\x00" * WRITE_CHUNK
-        while remaining > 0:
-            block = chunk[: min(remaining, WRITE_CHUNK)]
-            f.write(block)
-            remaining -= len(block)
+def write_gma(path, entry_name, entry_size, rng=None):
+    match = re.fullmatch(r"build/data_(\d+)\.bin", entry_name)
+    if match:
+        index = int(match.group(1))
+        if 0 <= index < TOTAL_GMAS:
+            bench_fixtures.write_volume_gma(path, index, entry_size)
+            return
+    seed = f"wd-volume-legacy|{entry_name}".encode()
+    bench_fixtures.write_filled_gma_file(path, entry_name, entry_size, seed)
 
 
 class GmaVolumeTests(unittest.TestCase):
@@ -68,6 +54,8 @@ class GmaVolumeTests(unittest.TestCase):
         if DIST_MODE or GENERATE_ONLY:
             tmp = REPO_ROOT / "dist" / "volume"
             keep = True
+            if tmp.exists():
+                shutil.rmtree(tmp)
         else:
             tmp = Path(tempfile.mkdtemp(prefix="wd-gma-volume-"))
             keep = False
@@ -76,38 +64,15 @@ class GmaVolumeTests(unittest.TestCase):
 
         tmp.mkdir(parents=True, exist_ok=True)
         os.chdir(tmp)
-        self.addCleanup(os.chdir, old_cwd)
         self.addCleanup(
             lambda: None if keep else shutil.rmtree(tmp, ignore_errors=True)
         )
-
-        rng = random.Random(SEED)
-        total_bytes = 0
-        expected_sizes = {}
+        self.addCleanup(os.chdir, old_cwd)
 
         start = perf_counter()
-        for index in range(TOTAL_GMAS):
-            unit = rng.random() ** 4
-            entry_size = int(MIN_SIZE + (MAX_SIZE - MIN_SIZE) * unit)
-            gma_path = tmp / f"volume_{index:03d}.gma"
-            write_gma(gma_path, f"build/data_{index}.bin", entry_size, rng)
-            total_bytes += gma_path.stat().st_size
-            expected_sizes[f"data_{index}.bin"] = entry_size
-
-        for index in range(TOTAL_BINS):
-            unit = rng.random() ** 4
-            inner_size = int(MIN_SIZE + (MAX_SIZE - MIN_SIZE) * unit)
-            inner_gma = (
-                build_gma(f"build/legacy_{index}.bin", inner_size)
-                + b"\x00" * inner_size
-            )
-            bin_path = tmp / f"legacy_{index:03d}.bin"
-            bin_path.write_bytes(
-                lzma.compress(inner_gma, format=lzma.FORMAT_ALONE, preset=1)
-                + b"WD-TRAILING-DATA"
-            )
-            total_bytes += bin_path.stat().st_size
-            expected_sizes[f"legacy_{index}.bin"] = inner_size
+        generated = bench_fixtures.write_volume_fixture_files(tmp)
+        total_bytes = generated["total_bytes"]
+        expected_sizes = generated["expected_sizes"]
 
         if GENERATE_ONLY:
             copy_app_bundle(tmp)
@@ -123,13 +88,17 @@ class GmaVolumeTests(unittest.TestCase):
             "fastgmad": str(BIN_DIR / f"fastgmad{EXE_SUFFIX}"),
         }
         summary = extract_addons.run_addon_extraction(exec_paths)
+        capabilities = bench_fixtures.collect_tool_capabilities(exec_paths)
+        expected_warnings = TOTAL_BINS
+        if not capabilities.get("fastgmad_summary_v1", True):
+            expected_warnings += TOTAL_GMAS + TOTAL_BINS
 
         self.assertEqual(summary["gma_found"], TOTAL_GMAS + TOTAL_BINS)
         self.assertEqual(summary["bin_found"], TOTAL_BINS)
         self.assertEqual(summary["gma_processed"], TOTAL_GMAS + TOTAL_BINS)
         self.assertEqual(summary["bin_processed"], TOTAL_BINS)
         self.assertEqual(summary["failures"], [])
-        self.assertEqual(len(summary["warnings"]), TOTAL_BINS)
+        self.assertEqual(len(summary["warnings"]), expected_warnings)
         self.assertEqual(summary["moved"], TOTAL_GMAS + TOTAL_BINS * 2)
 
         addon_dirs = list((tmp / "Extracted-Addons").glob("Addon*"))

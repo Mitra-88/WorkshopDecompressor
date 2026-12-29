@@ -91,6 +91,8 @@ def main():
                 handle_choice(choice)
             except SystemExit:
                 raise
+            except KeyboardInterrupt, EOFError:
+                raise
             except Exception as exc:  # noqa: BLE001
                 logger.error("Something failed unexpectedly: %s", exc)
                 logger.error(
@@ -98,10 +100,14 @@ def main():
                 )
                 ui.pause()
 
-    except KeyboardInterrupt, EOFError:
+    except KeyboardInterrupt:
         ui.render_spacer()
         ui.render_message("Force quitting...", "error")
-        sys.exit(0)
+        sys.exit(130)
+    except EOFError:
+        ui.render_spacer()
+        ui.render_message("Force quitting...", "error")
+        sys.exit(1)
 
 
 if __name__ == "__main__":

@@ -6,6 +6,7 @@ import shutil
 import sys
 import tarfile
 import tempfile
+import threading
 import unittest
 import urllib.error
 import zipfile
@@ -27,6 +28,9 @@ class ToolRecoveryTests(unittest.TestCase):
         self.tmp = Path(tempfile.mkdtemp(prefix="wd-recovery-test-"))
         self._old_cwd = os.getcwd()
         os.chdir(self.tmp)
+        delay = mock.patch.object(get_executable, "_RETRY_DELAY", 0)
+        delay.start()
+        self.addCleanup(delay.stop)
 
     def tearDown(self):
         os.chdir(self._old_cwd)
@@ -247,7 +251,7 @@ class ToolRecoveryTests(unittest.TestCase):
             return True
 
         get_executable._download_verified = fake_download
-        get_executable._startup_failure = lambda exe: None
+        get_executable._startup_failure = lambda exe, tool=None: None
         try:
             recovered = get_executable._recover_missing_tools(["fastgmad"], self.tmp)
         finally:
@@ -286,7 +290,7 @@ class ToolRecoveryTests(unittest.TestCase):
             return True
 
         get_executable._download_verified = fake_download
-        get_executable._startup_failure = lambda exe: None
+        get_executable._startup_failure = lambda exe, tool=None: None
         try:
             recovered = get_executable._recover_missing_tools(["fastgmad"], self.tmp)
         finally:
@@ -315,7 +319,7 @@ class ToolRecoveryTests(unittest.TestCase):
                 shutil.copyfile(archive, temp_path) or True
             )
         )
-        get_executable._startup_failure = lambda exe: "it stopped right away"
+        get_executable._startup_failure = lambda exe, tool=None: "it stopped right away"
         try:
             recovered = get_executable._recover_missing_tools(["fastgmad"], self.tmp)
         finally:
@@ -371,7 +375,7 @@ class ToolRecoveryTests(unittest.TestCase):
             return True
 
         get_executable._download_verified = fake_download
-        get_executable._startup_failure = lambda exe: None
+        get_executable._startup_failure = lambda exe, tool=None: None
         try:
             recovered = get_executable._recover_missing_tools(["fastgmad"], bin_dir)
         finally:
@@ -397,6 +401,167 @@ class ToolRecoveryTests(unittest.TestCase):
         system = platform.system()
 
         self.assertIn(system, get_executable._OS_KEYWORDS)
+
+    def test_fetch_release_asset_matches_darwin_fastgmad_and_7zip(self):
+        class FakeResponse(io.BytesIO):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        cases = (
+            (
+                "Mitra-88/fastgmad",
+                "fastgmad-aarch64-apple-darwin-0.8.0-abc.zip",
+            ),
+            ("Mitra-88/7zip", "7z-macos-arm64.tar.gz"),
+        )
+        for repo, asset_name in cases:
+            with self.subTest(asset=asset_name):
+                body = (
+                    __import__("json")
+                    .dumps(
+                        {
+                            "assets": [
+                                {
+                                    "name": asset_name,
+                                    "size": 10,
+                                    "digest": "sha256:" + "a" * 64,
+                                    "browser_download_url": "https://example/"
+                                    + asset_name,
+                                }
+                            ]
+                        }
+                    )
+                    .encode()
+                )
+                original = get_executable._open_url
+                get_executable._open_url = lambda url, timeout, body=body: FakeResponse(
+                    body
+                )
+                try:
+                    asset = get_executable._fetch_release_asset(
+                        repo, get_executable._OS_KEYWORDS["Darwin"]
+                    )
+                finally:
+                    get_executable._open_url = original
+                self.assertIsNotNone(asset)
+                self.assertEqual(asset[0], "https://example/" + asset_name)
+
+    def test_fetch_release_asset_rejects_bad_shapes(self):
+        original = get_executable._open_url
+        try:
+            for body in (
+                b"[]",
+                b"null",
+                b'{"assets": {}}',
+                b'{"assets": [{"name": "Tool-windows.zip"}]}',
+                (
+                    b'{"assets": [{"name": "Tool-windows.zip", "size": true, '
+                    b'"digest": "sha256:aa", "browser_download_url": "https://x"}]}'
+                ),
+            ):
+                with self.subTest(body=body):
+                    get_executable._open_url = lambda url, timeout, body=body: (
+                        io.BytesIO(body)
+                    )
+                    self.assertIsNone(
+                        get_executable._fetch_release_asset("owner/repo", "windows")
+                    )
+        finally:
+            get_executable._open_url = original
+
+    def test_download_retries_checksum_mismatch(self):
+        payload = b"good-bundle"
+        calls = []
+
+        def fake_open(url, timeout):
+            calls.append(url)
+            if len(calls) == 1:
+                return io.BytesIO(b"bad-bundle")
+            return io.BytesIO(payload)
+
+        temp_path = self.tmp / "download.bin"
+        with mock.patch.object(get_executable, "_open_url", side_effect=fake_open):
+            ok = get_executable._download_verified(
+                "https://example/bundle.zip",
+                "sha256",
+                hashlib.sha256(payload).hexdigest(),
+                len(payload),
+                temp_path,
+            )
+
+        self.assertTrue(ok)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(temp_path.read_bytes(), payload)
+
+    def test_download_local_open_error_does_not_contact_network(self):
+        target_dir = self.tmp / "directory-instead-of-file"
+        target_dir.mkdir()
+        calls = []
+        with mock.patch.object(
+            get_executable,
+            "_open_url",
+            side_effect=lambda url, timeout: calls.append(url),
+        ):
+            ok = get_executable._download_verified(
+                "https://example/bundle.zip",
+                "sha256",
+                "a" * 64,
+                10,
+                target_dir,
+            )
+        self.assertFalse(ok)
+        self.assertEqual(calls, [])
+
+    def test_extract_tool_handles_archive_runtime_error(self):
+        archive = self._make_zip({FASTMAD_NAME: FAKE_EXE})
+        with mock.patch.object(
+            get_executable.zipfile.ZipFile,
+            "open",
+            side_effect=RuntimeError("encrypted"),
+        ):
+            ok = get_executable._extract_tool(archive, FASTMAD_NAME, self.tmp / "out")
+        self.assertFalse(ok)
+        self.assertEqual(
+            [path for path in self.tmp.iterdir() if path.name.endswith(".part")],
+            [],
+        )
+
+    def test_extract_tool_uses_unique_temp_files(self):
+        archive = self._make_zip({FASTMAD_NAME: FAKE_EXE})
+        dest = self.tmp / "out"
+        barrier = threading.Barrier(2)
+        original_copy = get_executable.shutil.copyfileobj
+
+        def synced_copy(source, target, *args, **kwargs):
+            barrier.wait(timeout=5)
+            return original_copy(source, target, *args, **kwargs)
+
+        results = []
+        errors = []
+
+        def run():
+            try:
+                results.append(
+                    get_executable._extract_tool(archive, FASTMAD_NAME, dest)
+                )
+            except Exception as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        with mock.patch.object(
+            get_executable.shutil, "copyfileobj", side_effect=synced_copy
+        ):
+            threads = [threading.Thread(target=run) for _ in range(2)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(timeout=10)
+
+        self.assertEqual(errors, [])
+        self.assertEqual(results, [True, True])
+        self.assertEqual(dest.read_bytes(), FAKE_EXE)
 
 
 class ToolResolutionTests(unittest.TestCase):
@@ -466,7 +631,11 @@ class StartupCheckTests(unittest.TestCase):
         return mock.Mock(returncode=returncode, stdout=stdout, stderr=stderr)
 
     def test_zero_exit_passes(self):
-        with mock.patch.object(get_executable, "run", return_value=self._completed(0)):
+        with mock.patch.object(
+            get_executable,
+            "run",
+            return_value=self._completed(0, stdout="7-Zip (z) 26.06"),
+        ):
             self.assertIsNone(get_executable._startup_failure("7zz"))
 
     def test_output_passes_even_with_error_code(self):
@@ -474,6 +643,37 @@ class StartupCheckTests(unittest.TestCase):
             get_executable, "run", return_value=self._completed(2, stdout="FastGMAD")
         ):
             self.assertIsNone(get_executable._startup_failure("fastgmad"))
+
+    def test_wrong_output_does_not_pass(self):
+        with mock.patch.object(
+            get_executable,
+            "run",
+            return_value=self._completed(0, stdout="not the right program"),
+        ):
+            self.assertEqual(
+                get_executable._startup_failure("7zz"),
+                "it did not identify itself as 7-Zip",
+            )
+        with mock.patch.object(
+            get_executable,
+            "run",
+            return_value=self._completed(2, stderr="some unrelated error"),
+        ):
+            self.assertEqual(
+                get_executable._startup_failure("fastgmad"),
+                "it did not show fastgmad usage",
+            )
+
+    def test_fastgmad_requires_usage_exit_code(self):
+        with mock.patch.object(
+            get_executable,
+            "run",
+            return_value=self._completed(0, stderr="Fastgmad usage"),
+        ):
+            self.assertEqual(
+                get_executable._startup_failure("fastgmad"),
+                "it stopped right away with exit code 0",
+            )
 
     def test_silent_crash_reports_the_exit_code(self):
         with mock.patch.object(
@@ -542,7 +742,7 @@ class ToolSetupTests(unittest.TestCase):
         found = self._run_setup(reason)
 
         self.panel.assert_called_once_with({"7z": reason})
-        self.prompt.assert_called_once_with(["7z"])
+        self.prompt.assert_called_once_with(["7z"], validator=mock.ANY)
         self.assertEqual(found, {"7z": "mine/7zz"})
 
 

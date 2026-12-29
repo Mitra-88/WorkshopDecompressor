@@ -7,7 +7,7 @@ import threading
 import urllib.request
 from pathlib import Path
 
-from utils import APP_VERSION
+from utils import APP_VERSION, env_flag
 
 logger = logging.getLogger("workshop.update")
 
@@ -37,9 +37,15 @@ def _state_path():
 
 def _parse_version(tag):
     try:
-        return tuple(int(part) for part in tag.removeprefix("v").split("."))
-    except ValueError:
+        text = tag.strip()
+        if text[:1] in ("v", "V"):
+            text = text[1:]
+        parts = tuple(int(part) for part in text.split("."))
+    except AttributeError, ValueError:
         return None
+    while len(parts) > 1 and parts[-1] == 0:
+        parts = parts[:-1]
+    return parts
 
 
 def _read_last_notified():
@@ -47,7 +53,10 @@ def _read_last_notified():
         state = json.loads(_state_path().read_text(encoding="utf-8"))
     except OSError, ValueError:
         return None
-    return state.get("last_notified")
+    if not isinstance(state, dict):
+        return None
+    value = state.get("last_notified")
+    return value if isinstance(value, str) else None
 
 
 def _write_last_notified(tag):
@@ -71,8 +80,12 @@ def _latest_release():
     with urllib.request.urlopen(request, timeout=_CHECK_TIMEOUT) as response:
         release = json.load(response)
 
-    tag = release.get("tag_name") or ""
-    url = release.get("html_url") or ""
+    if not isinstance(release, dict):
+        return None
+    tag = release.get("tag_name")
+    url = release.get("html_url")
+    if not isinstance(tag, str) or not isinstance(url, str):
+        return None
 
     if _parse_version(tag) is None or not url.startswith(RELEASES_PREFIX):
         return None
@@ -98,7 +111,6 @@ def _check():
     with _lock:
         if _read_last_notified() != tag:
             _pending_notice = (tag, url)
-            _write_last_notified(tag)
 
 
 def _safe_check():
@@ -109,7 +121,7 @@ def _safe_check():
 
 
 def start():
-    if os.environ.get(OPT_OUT_ENV):
+    if env_flag(OPT_OUT_ENV):
         return
 
     if not (sys.stdout is not None and sys.stdout.isatty()):
@@ -122,4 +134,6 @@ def take_notice():
     with _lock:
         global _pending_notice
         notice, _pending_notice = _pending_notice, None
+        if notice:
+            _write_last_notified(notice[0])
     return notice

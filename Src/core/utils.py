@@ -1,17 +1,27 @@
 import logging
+import os
 import platform
 import struct
 import sys
 import tarfile
 import threading
 import zlib
+from collections import deque
 from datetime import datetime
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as package_version
 from os import process_cpu_count, rmdir, scandir
 from pathlib import Path
 from shutil import move
-from subprocess import DEVNULL, PIPE, SubprocessError, run
+from subprocess import (
+    DEVNULL,
+    PIPE,
+    CompletedProcess,
+    Popen,
+    SubprocessError,
+    TimeoutExpired,
+)
+from typing import NamedTuple
 
 logger = logging.getLogger("workshop.utils")
 
@@ -23,10 +33,105 @@ strict_mode = False
 
 _unique_name_lock = threading.Lock()
 _reserved_paths = set()
+_active_processes = set()
+_active_processes_lock = threading.Lock()
 
 
 def strict_enabled():
     return strict_mode
+
+
+def env_flag(name):
+    return os.environ.get(name, "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _path_key(path):
+    key = os.path.normcase(os.path.abspath(path))
+    if platform.system() == "Darwin":
+        key = key.casefold()
+    return key
+
+
+def _directory_name_key(name):
+    if platform.system() in ("Windows", "Darwin"):
+        return name.casefold()
+    return name
+
+
+def is_excluded_directory(name, excluded=excluded_directories):
+    return _directory_name_key(name) in {_directory_name_key(item) for item in excluded}
+
+
+def run_tracked(
+    command,
+    *,
+    stdin=None,
+    stdout=None,
+    stderr=None,
+    text=False,
+    errors=None,
+    check=False,
+    timeout=None,
+    capture_output=False,
+    **kwargs,
+):
+    if capture_output:
+        if stdout is not None or stderr is not None:
+            raise ValueError(
+                "stdout and stderr arguments may not be used with capture_output."
+            )
+        stdout = PIPE
+        stderr = PIPE
+
+    process = Popen(
+        command,
+        stdin=stdin,
+        stdout=stdout,
+        stderr=stderr,
+        text=text,
+        errors=errors,
+        **kwargs,
+    )
+    with _active_processes_lock:
+        _active_processes.add(process)
+
+    try:
+        try:
+            out, err = process.communicate(timeout=timeout)
+        except TimeoutExpired:
+            process.kill()
+            out, err = process.communicate()
+            raise
+        except BaseException:
+            if process.poll() is None:
+                try:
+                    process.terminate()
+                except OSError:
+                    pass
+                try:
+                    process.communicate(timeout=1)
+                except OSError, TimeoutExpired:
+                    process.kill()
+            raise
+    finally:
+        with _active_processes_lock:
+            _active_processes.discard(process)
+
+    completed = CompletedProcess(process.args, process.returncode, out, err)
+    if check:
+        completed.check_returncode()
+    return completed
+
+
+def cancel_running_processes():
+    with _active_processes_lock:
+        processes = list(_active_processes)
+    for process in processes:
+        if process.poll() is None:
+            try:
+                process.terminate()
+            except OSError:
+                pass
 
 
 def _git_commit():
@@ -34,10 +139,10 @@ def _git_commit():
         try:
             commit_file = Path(getattr(sys, "_MEIPASS", ".")) / "build_commit.txt"
             return commit_file.read_text(encoding="utf-8").strip() or "release"
-        except OSError:
+        except OSError, ValueError:
             return "release"
     try:
-        result = run(
+        result = run_tracked(
             ["git", "rev-parse", "--short", "HEAD"],
             capture_output=True,
             text=True,
@@ -89,14 +194,230 @@ python_version = platform.python_version()
 tool_versions = _tool_versions()
 
 
-def extraction_workers(max_workers, cores=None):
-    available = cores if cores is not None else (process_cpu_count() or 2)
-    return min(max_workers, max(1, available - 2), max(1, available * 3 // 4))
+MULTITHREADED_ARCHIVE_SUFFIXES = (".7z", ".xz", ".tar.xz")
+LIMITED_ARCHIVE_SUFFIXES = (".bz2", ".tar.bz2")
+LIMITED_ARCHIVE_THREADS = 2
+ERROR_INSUFFICIENT_BUFFER = 122
 
 
-def _sevenzip_pass(seven_zip_path, archive_path, output_dir):
-    result = run(
-        [str(seven_zip_path), "x", str(archive_path), f"-o{output_dir}", "-y"],
+def _windows_affinity_cpus():
+    if platform.system() != "Windows":
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+        kernel32.GetProcessGroupAffinity.argtypes = [
+            wintypes.HANDLE,
+            ctypes.POINTER(wintypes.USHORT),
+            ctypes.POINTER(wintypes.USHORT),
+        ]
+        kernel32.GetProcessGroupAffinity.restype = wintypes.BOOL
+        kernel32.GetProcessAffinityMask.argtypes = [
+            wintypes.HANDLE,
+            ctypes.POINTER(ctypes.c_size_t),
+            ctypes.POINTER(ctypes.c_size_t),
+        ]
+        kernel32.GetProcessAffinityMask.restype = wintypes.BOOL
+        kernel32.GetActiveProcessorCount.argtypes = [wintypes.WORD]
+        kernel32.GetActiveProcessorCount.restype = wintypes.DWORD
+
+        current = kernel32.GetCurrentProcess()
+        group_count = wintypes.USHORT(1)
+        group_array = (wintypes.USHORT * 1)()
+        groups = []
+        ok = kernel32.GetProcessGroupAffinity(
+            current, ctypes.byref(group_count), group_array
+        )
+        if ok:
+            groups = [group_array[index] for index in range(group_count.value)]
+        elif (
+            ctypes.get_last_error() == ERROR_INSUFFICIENT_BUFFER
+            and group_count.value > 1
+        ):
+            group_array = (wintypes.USHORT * group_count.value)()
+            ok = kernel32.GetProcessGroupAffinity(
+                current, ctypes.byref(group_count), group_array
+            )
+            if ok:
+                groups = [group_array[index] for index in range(group_count.value)]
+
+        process_mask = ctypes.c_size_t(0)
+        system_mask = ctypes.c_size_t(0)
+        mask_ok = bool(
+            kernel32.GetProcessAffinityMask(
+                current, ctypes.byref(process_mask), ctypes.byref(system_mask)
+            )
+        )
+
+        if len(groups) == 1:
+            if mask_ok and process_mask.value:
+                return process_mask.value.bit_count()
+            active = kernel32.GetActiveProcessorCount(groups[0])
+            return active or None
+        if len(groups) > 1:
+            total = 0
+            for group in groups:
+                active = kernel32.GetActiveProcessorCount(group)
+                if not active:
+                    return None
+                total += active
+            return total or None
+        if mask_ok and process_mask.value:
+            return process_mask.value.bit_count()
+        return None
+    except AttributeError, OSError:
+        return None
+
+
+def available_cpus(cores=None):
+    if cores is not None:
+        return max(1, cores)
+    detected = process_cpu_count() or 2
+    affinity = _windows_affinity_cpus()
+    if affinity is not None:
+        detected = min(detected, affinity)
+    return max(1, detected)
+
+
+def cpu_budget(cores=None):
+    return max(1, available_cpus(cores) - 2)
+
+
+def archive_thread_cap(archive_path):
+    name = Path(archive_path).name.lower()
+    if name.endswith(MULTITHREADED_ARCHIVE_SUFFIXES):
+        return None
+    if name.endswith(LIMITED_ARCHIVE_SUFFIXES):
+        return LIMITED_ARCHIVE_THREADS
+    return 1
+
+
+def archive_uses_threads(archive_path):
+    return archive_thread_cap(archive_path) != 1
+
+
+class StagePlan(NamedTuple):
+    batches: list
+    plain: list
+    workers: int
+
+
+def plan_extraction(files, max_workers, budget, thread_cap=None):
+    files = list(files)
+    if not files:
+        return StagePlan([], [], 0)
+    if thread_cap is None:
+        workers = min(max_workers, budget, len(files))
+        return StagePlan([], files, max(1, workers))
+
+    wide = deque()
+    narrow = deque()
+    plain = deque()
+    for file in files:
+        cap = thread_cap(file)
+        if cap is None:
+            wide.append(file)
+        elif cap > 1:
+            narrow.append(file)
+        else:
+            plain.append(file)
+
+    batches = []
+    while narrow:
+        count = min(len(narrow), max_workers, budget)
+        threads = max(1, min(LIMITED_ARCHIVE_THREADS, budget // count))
+        items = [(narrow.popleft(), threads) for _ in range(count)]
+        used = count * threads
+        while wide and len(items) < max_workers and budget - used >= 2:
+            items.append((wide.popleft(), 2))
+            used += 2
+        while plain and len(items) < max_workers and budget - used > 0:
+            items.append((plain.popleft(), 1))
+            used += 1
+        batches.append(items)
+
+    while wide:
+        if plain and len(wide) >= 2 and budget >= 2 and max_workers >= 2:
+            count = 2
+            reserve = min(2, max(0, budget - count))
+            each = max(1, (budget - reserve) // count)
+            items = [(wide.popleft(), each) for _ in range(count)]
+            used = count * each
+            while plain and len(items) < max_workers and budget - used > 0:
+                items.append((plain.popleft(), 1))
+                used += 1
+            batches.append(items)
+        elif plain and len(wide) == 1:
+            reserve = min(2, max(0, budget - 1))
+            each = max(1, budget - reserve)
+            items = [(wide.popleft(), each)]
+            used = each
+            while plain and len(items) < max_workers and budget - used > 0:
+                items.append((plain.popleft(), 1))
+                used += 1
+            batches.append(items)
+        else:
+            count = min(len(wide), max_workers, budget)
+            chunk = [wide.popleft() for _ in range(count)]
+            share, extra = divmod(budget, count)
+            batches.append(
+                [
+                    (file, share + (1 if index < extra else 0))
+                    for index, file in enumerate(chunk)
+                ]
+            )
+
+    remaining_plain = list(plain)
+    plain_workers = (
+        min(max_workers, budget, len(remaining_plain)) if remaining_plain else 0
+    )
+    return StagePlan(batches, remaining_plain, plain_workers)
+
+
+def log_extraction_plan(logger, label, plan, capacity, budget):
+    if not logger.isEnabledFor(logging.DEBUG):
+        return
+    logger.debug(
+        "%s: %d usable CPUs, budget %d, %d batches, "
+        "%d queued single-thread files with up to %d workers",
+        label,
+        capacity,
+        budget,
+        len(plan.batches),
+        len(plan.plain),
+        plan.workers,
+    )
+    for index, batch in enumerate(plan.batches, 1):
+        allocation = ", ".join(
+            f"{Path(file).name} ({threads} threads)" for file, threads in batch
+        )
+        logger.debug(
+            "%s batch %d (workers=%d): %s", label, index, len(batch), allocation
+        )
+    if plan.plain:
+        logger.debug(
+            "%s single-thread pool (workers=%d, 1 thread each): %s",
+            label,
+            plan.workers,
+            ", ".join(Path(file).name for file in plan.plain),
+        )
+
+
+def _sevenzip_pass(seven_zip_path, archive_path, output_dir, threads=1):
+    archive_path = Path(archive_path).resolve()
+    output_dir = Path(output_dir).resolve()
+    result = run_tracked(
+        [
+            str(seven_zip_path),
+            "x",
+            str(archive_path),
+            f"-o{output_dir}",
+            "-y",
+            f"-mmt{threads}",
+        ],
         stdin=DEVNULL,
         stdout=DEVNULL,
         stderr=PIPE,
@@ -104,8 +425,7 @@ def _sevenzip_pass(seven_zip_path, archive_path, output_dir):
         errors="replace",
         check=False,
     )
-    message = result.stderr.strip() or f"exited with code {result.returncode}"
-    return result.returncode, message
+    return result.returncode, result.stderr.strip()
 
 
 def _single_inner_tar(output_dir):
@@ -146,67 +466,67 @@ def _is_fatal(returncode, message):
     return not _legacy_only(returncode, message)
 
 
-def _tar_is_complete(tar_path, output_dir):
+def _tar_has_end_marker(tar_path, end_offset):
     try:
         total = Path(tar_path).stat().st_size
+        if end_offset % 512 or total - end_offset < 1024:
+            return False
+        with open(tar_path, "rb") as tar:
+            tar.seek(end_offset)
+            return tar.read(1024) == b"\x00" * 1024
     except OSError:
         return False
 
+
+def _tar_link_is_safe(output_root, base, target):
+    if not target or target.startswith(("/", "\\")):
+        return False
+    try:
+        target_path = Path(target)
+        if target_path.is_absolute() or target_path.drive:
+            return False
+        return (base / target_path).resolve().is_relative_to(output_root)
+    except OSError:
+        return False
+
+
+def _tar_is_complete(tar_path, output_dir):
     output_root = Path(output_dir).resolve()
-    offset = 0
+    members = []
+    try:
+        with tarfile.open(tar_path, "r:") as archive:
+            while (member := archive.next()) is not None:
+                members.append(member)
+            end_offset = archive.offset
+    except OSError, tarfile.TarError, EOFError, ValueError:
+        return False
+    if not _tar_has_end_marker(tar_path, end_offset):
+        return False
 
-    with open(tar_path, "rb") as tar:
-        while offset < total:
-            if total - offset < 512:
-                tar.seek(offset)
-                return not tar.read().strip(b"\x00")
+    for member in members:
+        if not member.name:
+            return False
+        try:
+            extracted = (Path(output_dir) / member.name).resolve()
+        except OSError:
+            return False
+        if not extracted.is_relative_to(output_root):
+            return False
 
-            tar.seek(offset)
-            header = tar.read(512)
-
-            if header == b"\x00" * 512:
-                return True
-
+        if member.isfile():
             try:
-                entry = tarfile.TarInfo.frombuf(header, "utf-8", "surrogateescape")
-            except tarfile.HeaderError:
+                if not extracted.is_file() or extracted.stat().st_size != member.size:
+                    return False
+            except OSError:
                 return False
-
-            offset += 512
-            data_end = offset + entry.size
-
-            if entry.size < 0 or data_end > total:
-                return False
-
-            if entry.isfile():
-                try:
-                    extracted = (Path(output_dir) / entry.name).resolve()
-                    inside = extracted.is_relative_to(output_root)
-                except OSError:
-                    return False
-
-                # shortcut: names 7-Zip rewrites are compared by their tar name,
-                # a sanitized good archive fails closed; scan output dirs instead
-                # only if reports show legitimate archives being rejected.
-                if not inside:
-                    return False
-
-                try:
-                    if (
-                        not extracted.is_file()
-                        or extracted.stat().st_size != entry.size
-                    ):
-                        return False
-                except OSError:
-                    return False
-
-            next_offset = offset + -(-entry.size // 512) * 512
-
-            if next_offset > total:
-                tar.seek(data_end)
-                return not tar.read().strip(b"\x00")
-
-            offset = next_offset
+        elif (
+            member.issym()
+            and not _tar_link_is_safe(output_root, extracted.parent, member.linkname)
+        ) or (
+            member.islnk()
+            and not _tar_link_is_safe(output_root, output_root, member.linkname)
+        ):
+            return False
 
     return True
 
@@ -308,6 +628,20 @@ def _zip_entry_data(archive, start, method, csize, usize, crc):
     return ("ok" if digest == crc and produced == usize else "bad"), produced
 
 
+def _zip_descriptor_match(data, digest, consumed, produced, *, zip64, with_signature):
+    offset = 4 if with_signature else 0
+    if with_signature and data[:4] != _ZIP_DESCRIPTOR:
+        return None
+    fmt = "<IQQ" if zip64 else "<III"
+    size = struct.calcsize(fmt)
+    if len(data) < offset + size:
+        return None
+    crc, csize, usize = struct.unpack_from(fmt, data, offset)
+    if crc == digest and csize == consumed and usize == produced:
+        return offset + size
+    return None
+
+
 def _zip_streamed_deflate(archive, start):
     archive.seek(start)
     decompressor = zlib.decompressobj(-15)
@@ -318,32 +652,39 @@ def _zip_streamed_deflate(archive, start):
     while not decompressor.eof:
         chunk = archive.read(_ZIP_CHUNK)
         if not chunk:
-            return "cut", 0
+            return "cut", 0, 0
         consumed += len(chunk)
         try:
             output = decompressor.decompress(chunk)
         except zlib.error:
-            return "bad", 0
+            return "bad", 0, 0
         digest = zlib.crc32(output, digest)
         produced += len(output)
 
     consumed -= len(decompressor.unused_data)
     archive.seek(start + consumed)
-    head = archive.read(4)
-    body = archive.read(12) if head == _ZIP_DESCRIPTOR else head + archive.read(8)
+    data = archive.read(24)
+    if len(data) < 12:
+        return "cut", 0, 0
 
-    if len(body) < 12:
-        return "cut", 0
+    for with_signature, zip64 in (
+        (False, False),
+        (True, False),
+        (False, True),
+        (True, True),
+    ):
+        size = _zip_descriptor_match(
+            data,
+            digest,
+            consumed,
+            produced,
+            zip64=zip64,
+            with_signature=with_signature,
+        )
+        if size is not None:
+            return "ok", start + consumed + size, produced
 
-    crc, csize, usize = struct.unpack("<III", body)
-
-    if csize == 0xFFFFFFFF or usize == 0xFFFFFFFF:
-        return None, 0
-
-    if digest != crc or produced != usize:
-        return "bad", 0
-
-    return "ok", start + consumed + (16 if head == _ZIP_DESCRIPTOR else 12)
+    return "bad", 0, 0
 
 
 def _zip_verdict(zip_path, output_dir):
@@ -422,7 +763,7 @@ def _zip_scan(archive, total, output_root):
             if method != 8 or csize or usize or crc:
                 return None
 
-            state, next_offset = _zip_streamed_deflate(archive, data_start)
+            state, next_offset, usize = _zip_streamed_deflate(archive, data_start)
 
             if state is None:
                 return None
@@ -487,12 +828,17 @@ def _zip_warning_kind(messages):
     return "verified"
 
 
-def run_sevenzip_extraction(seven_zip_path, archive_path, output_dir):
+def run_sevenzip_extraction(seven_zip_path, archive_path, output_dir, threads=1):
     output_dir = Path(output_dir)
     archive_path = Path(archive_path)
+    compound_tar = archive_path.name.lower().endswith(
+        (".tar.gz", ".tar.xz", ".tar.bz2")
+    )
 
-    returncode, message = _sevenzip_pass(seven_zip_path, archive_path, output_dir)
-    inner_tar = _single_inner_tar(output_dir)
+    returncode, message = _sevenzip_pass(
+        seven_zip_path, archive_path, output_dir, threads
+    )
+    inner_tar = _single_inner_tar(output_dir) if compound_tar else None
     inner_code = inner_message = None
 
     if inner_tar is not None:
@@ -506,6 +852,13 @@ def run_sevenzip_extraction(seven_zip_path, archive_path, output_dir):
     if inner_tar is not None:
         if not _tar_is_complete(inner_tar, output_dir):
             return False, None, codes[-1], _tar_failure_reason("inner")
+        if _is_fatal(inner_code, inner_message):
+            return (
+                False,
+                None,
+                inner_code,
+                f"7-Zip could not extract the inner tar. Details: {_last_message_line(inner_message)}",
+            )
 
         extracted = any(entry != inner_tar for entry in output_dir.iterdir())
 
@@ -660,10 +1013,10 @@ def unique_name(file_path):
             candidate = (
                 p if counter == 0 else p.with_name(f"{p.stem}-{counter}{p.suffix}")
             )
-            cand_str = str(candidate.absolute())
+            cand_key = _path_key(candidate)
 
-            if not candidate.exists() and cand_str not in _reserved_paths:
-                _reserved_paths.add(cand_str)
+            if not candidate.exists() and cand_key not in _reserved_paths:
+                _reserved_paths.add(cand_key)
                 return candidate
 
             counter += 1
@@ -717,31 +1070,84 @@ def record_failure(source, partial, reason):
         logger.warning("Could not write the failure log in %s: %s", failed_dir, exc)
 
 
-def remove_empty_directories(directory, excluded=excluded_directories):
+def existing_empty_directories(directory, excluded=excluded_directories):
+    preserved = set()
+
+    def _walk(path):
+        try:
+            with scandir(path) as entries:
+                children = list(entries)
+        except OSError:
+            return False
+        empty_tree = True
+        for entry in children:
+            try:
+                if entry.is_symlink() or entry.is_junction():
+                    empty_tree = False
+                elif entry.is_dir(follow_symlinks=False):
+                    if is_excluded_directory(entry.name, excluded) or not _walk(
+                        entry.path
+                    ):
+                        empty_tree = False
+                else:
+                    empty_tree = False
+            except OSError:
+                empty_tree = False
+        if empty_tree:
+            preserved.add(_path_key(path))
+        return empty_tree
+
+    root = Path(directory)
+    _walk(root)
+    preserved.discard(_path_key(root))
+    return preserved
+
+
+def remove_empty_directories(directory, excluded=excluded_directories, preserve=None):
+    preserve = preserve or set()
     dir_path = Path(directory)
-    if dir_path.name in excluded:
+    if is_excluded_directory(dir_path.name, excluded):
+        return 0
+    if dir_path.is_symlink() or dir_path.is_junction():
+        return 0
+    if _path_key(dir_path) in preserve:
         return 0
 
-    deleted = 0
-    try:
-        with scandir(dir_path) as entries:
-            children = list(entries)
-    except PermissionError, FileNotFoundError:
-        return 0
-
-    for entry in children:
-        if entry.is_dir() and entry.name not in excluded:
-            deleted += remove_empty_directories(entry.path, excluded)
-
-    try:
-        with scandir(dir_path) as entries:
-            if any(True for _ in entries):
-                return deleted
-    except PermissionError, FileNotFoundError:
+    def _clear_children(path):
+        deleted = 0
+        try:
+            with scandir(path) as entries:
+                children = list(entries)
+        except OSError:
+            return 0
+        for entry in children:
+            try:
+                if entry.is_symlink() or entry.is_junction():
+                    continue
+                if not entry.is_dir(follow_symlinks=False):
+                    continue
+            except OSError:
+                continue
+            if is_excluded_directory(entry.name, excluded):
+                continue
+            child = Path(entry.path)
+            if _path_key(child) in preserve:
+                continue
+            deleted += _clear_directory(child)
         return deleted
 
-    try:
-        rmdir(dir_path)
-        return deleted + 1
-    except OSError:
-        return deleted
+    def _clear_directory(path):
+        deleted = _clear_children(path)
+        try:
+            with scandir(path) as entries:
+                if any(True for _ in entries):
+                    return deleted
+        except OSError:
+            return deleted
+        try:
+            rmdir(path)
+            return deleted + 1
+        except OSError:
+            return deleted
+
+    return _clear_children(dir_path)

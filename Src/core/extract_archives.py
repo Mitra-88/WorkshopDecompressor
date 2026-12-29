@@ -8,9 +8,15 @@ from time import time
 import ui
 from get_executable import ensure_executable_paths
 from utils import (
-    excluded_directories,
-    extraction_workers,
+    archive_thread_cap,
+    available_cpus,
+    cancel_running_processes,
+    cpu_budget,
+    existing_empty_directories,
     format_time,
+    is_excluded_directory,
+    log_extraction_plan,
+    plan_extraction,
     plural,
     record_failure,
     remove_empty_directories,
@@ -23,7 +29,6 @@ from utils import (
 logger = logging.getLogger("workshop.archives")
 
 MAX_WORKERS = 10
-workers = extraction_workers(MAX_WORKERS)
 
 ARCHIVE_EXTENSIONS = frozenset(
     {
@@ -34,6 +39,8 @@ ARCHIVE_EXTENSIONS = frozenset(
         ".tar.gz",
         ".tar.xz",
         ".tar.bz2",
+        ".xz",
+        ".bz2",
     }
 )
 
@@ -70,7 +77,7 @@ def find_archives(start_dir="."):
     archives = []
 
     for root, dirnames, filenames in Path(start_dir).walk():
-        dirnames[:] = [d for d in dirnames if d not in excluded_directories]
+        dirnames[:] = [d for d in dirnames if not is_excluded_directory(d)]
         for filename in filenames:
             ext = _get_archive_extension(filename)
             if ext in ARCHIVE_EXTENSIONS:
@@ -79,7 +86,7 @@ def find_archives(start_dir="."):
     return archives
 
 
-def extract_archive(archive_path, leftover_dir, seven_zip_path):
+def extract_archive(archive_path, leftover_dir, seven_zip_path, threads=1):
     archive_path = Path(archive_path)
     output_dir = None
 
@@ -90,7 +97,7 @@ def extract_archive(archive_path, leftover_dir, seven_zip_path):
         output_dir.mkdir(parents=True, exist_ok=True)
 
         ok, kind, _returncode, message = run_sevenzip_extraction(
-            seven_zip_path, archive_path, output_dir
+            seven_zip_path, archive_path, output_dir, threads
         )
 
         if not ok:
@@ -106,11 +113,7 @@ def extract_archive(archive_path, leftover_dir, seven_zip_path):
         if warning:
             logger.warning("Extracted %s. %s", archive_path.name, warning)
 
-        dest = leftover_dir / archive_path.name
-
-        if dest.exists():
-            dest = unique_name(dest)
-
+        dest = unique_name(leftover_dir / archive_path.name)
         move(archive_path, dest)
 
         return {
@@ -134,7 +137,7 @@ def extract_archive(archive_path, leftover_dir, seven_zip_path):
 
 
 def _process_parallel_archives(
-    files,
+    plan,
     stage,
     description,
     worker,
@@ -145,49 +148,67 @@ def _process_parallel_archives(
     processed = 0
     failures = []
     warnings = []
+    total = sum(len(batch) for batch in plan.batches) + len(plan.plain)
+    runs = [
+        (
+            len(batch),
+            [(file, leftover_dir, tool_path, threads) for file, threads in batch],
+        )
+        for batch in plan.batches
+    ]
+    if plan.plain:
+        runs.append(
+            (
+                plan.workers,
+                [(file, leftover_dir, tool_path, 1) for file in plan.plain],
+            )
+        )
 
-    with (
-        progress_factory(stage, description, len(files)) as advance,
-        ThreadPoolExecutor(max_workers=workers) as executor,
-    ):
-        futures = {
-            executor.submit(worker, file, leftover_dir, tool_path): file
-            for file in files
-        }
-
-        try:
-            for future in as_completed(futures):
-                source = futures[future]
+    with progress_factory(stage, description, total) as advance:
+        for workers_allowed, tasks in runs:
+            executor = ThreadPoolExecutor(max_workers=workers_allowed)
+            aborted = False
+            try:
+                futures = {executor.submit(worker, *args): args[0] for args in tasks}
 
                 try:
-                    outcome = future.result()
-                except Exception as exc:  # noqa: BLE001
-                    outcome = {
-                        "file": Path(source),
-                        "success": False,
-                        "error": f"Unexpected problem: {exc}",
-                    }
-                    logger.debug("Archive extraction exception: %s", exc)
+                    for future in as_completed(futures):
+                        source = futures[future]
 
-                processed += 1
+                        try:
+                            outcome = future.result()
+                        except Exception as exc:  # noqa: BLE001
+                            outcome = {
+                                "file": Path(source),
+                                "success": False,
+                                "error": f"Unexpected problem: {exc}",
+                            }
+                            logger.debug("Archive extraction exception: %s", exc)
 
-                if not outcome["success"]:
-                    failures.append(outcome)
-                    _log_archive_failure(outcome)
-                    record_failure(
-                        outcome["file"],
-                        outcome.get("partial"),
-                        outcome.get("error") or "Unknown cause.",
-                    )
-                elif outcome.get("warning"):
-                    warnings.append(
-                        {"file": Path(source), "message": outcome["warning"]}
-                    )
+                        processed += 1
 
-                advance()
-        except KeyboardInterrupt:
-            executor.shutdown(wait=False, cancel_futures=True)
-            raise
+                        if not outcome["success"]:
+                            failures.append(outcome)
+                            _log_archive_failure(outcome)
+                            record_failure(
+                                outcome["file"],
+                                outcome.get("partial"),
+                                outcome.get("error") or "Unknown cause.",
+                            )
+                        elif outcome.get("warning"):
+                            warnings.append(
+                                {"file": Path(source), "message": outcome["warning"]}
+                            )
+
+                        advance()
+                except KeyboardInterrupt:
+                    aborted = True
+                    cancel_running_processes()
+                    executor.shutdown(wait=False, cancel_futures=True)
+                    raise
+            finally:
+                if not aborted:
+                    executor.shutdown(wait=True)
 
     return processed, failures, warnings
 
@@ -214,6 +235,7 @@ def run_archive_extraction(progress_factory=None, seven_zip_path=None):
         }
 
     logger.info("Found %s", plural(len(archives), "archive"))
+    preserved_dirs = existing_empty_directories(".")
 
     leftover_dir = Path("Leftover")
     try:
@@ -225,6 +247,16 @@ def run_archive_extraction(progress_factory=None, seven_zip_path=None):
         ) from exc
 
     start_time = time()
+    capacity = available_cpus()
+    budget = cpu_budget(capacity)
+    logger.debug(
+        "CPU capacity: %d logical CPUs, budget: %d thread slots", capacity, budget
+    )
+    plan = plan_extraction(archives, MAX_WORKERS, budget, archive_thread_cap)
+    log_extraction_plan(logger, "archive stage", plan, capacity, budget)
+    workers = max(
+        [len(batch) for batch in plan.batches] + ([plan.workers] if plan.plain else [0])
+    )
 
     logger.info(
         "[2/3] Extracting archives (%s, %d workers)...",
@@ -232,7 +264,7 @@ def run_archive_extraction(progress_factory=None, seven_zip_path=None):
         workers,
     )
     processed, failures, warnings = _process_parallel_archives(
-        archives,
+        plan,
         "archive",
         "Extracting archives",
         extract_archive,
@@ -247,7 +279,7 @@ def run_archive_extraction(progress_factory=None, seven_zip_path=None):
     )
 
     logger.info("[3/3] Cleaning up...")
-    deleted_dirs_count = remove_empty_directories(".")
+    deleted_dirs_count = remove_empty_directories(".", preserve=preserved_dirs)
 
     if deleted_dirs_count:
         logger.info(
@@ -271,6 +303,10 @@ def run_archive_extraction(progress_factory=None, seven_zip_path=None):
     }
 
     logger.info("Archive extraction completed in %s", summary["elapsed"])
+    logger.debug(
+        "Archive throughput: %.1f files/s",
+        processed / elapsed_time if elapsed_time else 0.0,
+    )
     return summary
 
 
