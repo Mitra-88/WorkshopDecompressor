@@ -85,9 +85,8 @@ class GmaVolumeTests(unittest.TestCase):
         }
         summary = extract_addons.run_addon_extraction(exec_paths)
         capabilities = bench_fixtures.collect_tool_capabilities(exec_paths)
+        self.assertTrue(capabilities.get("fastgmad_report_v2"))
         expected_warnings = 0
-        if not capabilities.get("fastgmad_summary_v1", True):
-            expected_warnings += TOTAL_GMAS + TOTAL_BINS
 
         self.assertEqual(summary["gma_found"], TOTAL_GMAS + TOTAL_BINS)
         self.assertEqual(summary["bin_found"], TOTAL_BINS)

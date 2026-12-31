@@ -1,5 +1,6 @@
 import hashlib
 import io
+import json
 import os
 import platform
 import shutil
@@ -234,7 +235,7 @@ class ToolRecoveryTests(unittest.TestCase):
         original_download = get_executable._download_verified
         original_smoke = get_executable._startup_failure
 
-        get_executable._fetch_release_asset = lambda repo, keyword: (
+        get_executable._fetch_release_asset = lambda repo, keyword, asset_prefix=None: (
             "https://example/bundle.zip",
             "sha256",
             "0" * 64,
@@ -273,7 +274,7 @@ class ToolRecoveryTests(unittest.TestCase):
         original_download = get_executable._download_verified
         original_smoke = get_executable._startup_failure
 
-        get_executable._fetch_release_asset = lambda repo, keyword: (
+        get_executable._fetch_release_asset = lambda repo, keyword, asset_prefix=None: (
             "https://example/FastGmad-Linux-x86-64-v3.tar.gz",
             "sha256",
             "0" * 64,
@@ -305,7 +306,7 @@ class ToolRecoveryTests(unittest.TestCase):
         original_download = get_executable._download_verified
         original_smoke = get_executable._startup_failure
 
-        get_executable._fetch_release_asset = lambda repo, keyword: (
+        get_executable._fetch_release_asset = lambda repo, keyword, asset_prefix=None: (
             "https://example/bundle.zip",
             "sha256",
             "0" * 64,
@@ -334,7 +335,7 @@ class ToolRecoveryTests(unittest.TestCase):
         original_download = get_executable._download_verified
         original_smoke = get_executable._startup_failure
 
-        get_executable._fetch_release_asset = lambda repo, keyword: (
+        get_executable._fetch_release_asset = lambda repo, keyword, asset_prefix=None: (
             "https://example/bundle.zip",
             "sha256",
             "0" * 64,
@@ -365,7 +366,7 @@ class ToolRecoveryTests(unittest.TestCase):
         original_download = get_executable._download_verified
         original_smoke = get_executable._startup_failure
 
-        get_executable._fetch_release_asset = lambda repo, keyword: (
+        get_executable._fetch_release_asset = lambda repo, keyword, asset_prefix=None: (
             "https://example/bundle.zip",
             "sha256",
             "0" * 64,
@@ -393,7 +394,7 @@ class ToolRecoveryTests(unittest.TestCase):
         original_fetch = get_executable._fetch_release_asset
         original_download = get_executable._download_verified
 
-        get_executable._fetch_release_asset = lambda repo, keyword: (
+        get_executable._fetch_release_asset = lambda repo, keyword, asset_prefix=None: (
             "https://example/bundle.zip",
             "sha256",
             "0" * 64,
@@ -420,7 +421,7 @@ class ToolRecoveryTests(unittest.TestCase):
         original_download = get_executable._download_verified
         original_smoke = get_executable._startup_failure
 
-        get_executable._fetch_release_asset = lambda repo, keyword: (
+        get_executable._fetch_release_asset = lambda repo, keyword, asset_prefix=None: (
             "https://example/bundle.zip",
             "sha256",
             "0" * 64,
@@ -443,6 +444,112 @@ class ToolRecoveryTests(unittest.TestCase):
             get_executable._startup_failure = original_smoke
 
         self.assertEqual(recovered, {"fastgmad": str(bin_dir / FASTMAD_NAME)})
+
+    def test_recover_sevenzip_extracts_bridge_and_library(self):
+        system = platform.system()
+        bridge_name = get_executable._executables_for(system)["7z"]
+        library_name = get_executable._sevenzip_library_name(system)
+        archive = self._make_zip(
+            {bridge_name: FAKE_EXE, library_name: b"shared library"}
+        )
+        seen_prefix = []
+
+        def fake_fetch(repo, keyword, asset_prefix=None):
+            seen_prefix.append(asset_prefix)
+            return (
+                "https://example/7zbridge.zip",
+                "sha256",
+                "0" * 64,
+                100,
+            )
+
+        def fake_download(
+            url, algo, expected_hash, expected_size, temp_path, progress_factory=None
+        ):
+            shutil.copyfile(archive, temp_path)
+            return True
+
+        original_fetch = get_executable._fetch_release_asset
+        original_download = get_executable._download_verified
+        original_smoke = get_executable._startup_failure
+        get_executable._fetch_release_asset = fake_fetch
+        get_executable._download_verified = fake_download
+        get_executable._startup_failure = lambda exe, tool=None: None
+        try:
+            recovered = get_executable._recover_missing_tools(["7z"], self.tmp)
+        finally:
+            get_executable._fetch_release_asset = original_fetch
+            get_executable._download_verified = original_download
+            get_executable._startup_failure = original_smoke
+
+        self.assertEqual(seen_prefix, ["7zbridge-"])
+        self.assertEqual(recovered, {"7z": str(self.tmp / bridge_name)})
+        self.assertEqual((self.tmp / bridge_name).read_bytes(), FAKE_EXE)
+        self.assertEqual((self.tmp / library_name).read_bytes(), b"shared library")
+
+    def test_recover_sevenzip_removes_partial_bundle_when_library_missing(self):
+        system = platform.system()
+        bridge_name = get_executable._executables_for(system)["7z"]
+        archive = self._make_zip({bridge_name: FAKE_EXE})
+
+        original_fetch = get_executable._fetch_release_asset
+        original_download = get_executable._download_verified
+        original_smoke = get_executable._startup_failure
+        get_executable._fetch_release_asset = lambda repo, keyword, asset_prefix=None: (
+            "https://example/7zbridge.zip",
+            "sha256",
+            "0" * 64,
+            100,
+        )
+        get_executable._download_verified = (
+            lambda url, algo, expected_hash, expected_size, temp_path, progress_factory=None: (
+                shutil.copyfile(archive, temp_path) or True
+            )
+        )
+        get_executable._startup_failure = lambda exe, tool=None: None
+        try:
+            recovered = get_executable._recover_missing_tools(["7z"], self.tmp)
+        finally:
+            get_executable._fetch_release_asset = original_fetch
+            get_executable._download_verified = original_download
+            get_executable._startup_failure = original_smoke
+
+        self.assertEqual(recovered, {})
+        self.assertFalse((self.tmp / bridge_name).exists())
+
+    def test_fetch_release_asset_prefers_bridge_asset_with_prefix(self):
+        class FakeResponse(io.BytesIO):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        asset_list = [
+            {
+                "name": "7zz-x86_64-pc-windows-msvc-26.07-abc.zip",
+                "size": 10,
+                "digest": "sha256:" + "a" * 64,
+                "browser_download_url": "https://example/7zz.zip",
+            },
+            {
+                "name": "7zbridge-x86_64-pc-windows-msvc-26.07-abc.zip",
+                "size": 10,
+                "digest": "sha256:" + "b" * 64,
+                "browser_download_url": "https://example/7zbridge.zip",
+            },
+        ]
+        original = get_executable._open_url
+        get_executable._open_url = lambda url, timeout: FakeResponse(
+            json.dumps({"assets": asset_list}).encode()
+        )
+        try:
+            asset = get_executable._fetch_release_asset(
+                "Mitra-88/7zip", "windows", "7zbridge-"
+            )
+        finally:
+            get_executable._open_url = original
+        self.assertEqual(asset[0], "https://example/7zbridge.zip")
 
     def test_fetch_release_asset_rejects_non_json_response(self):
         original_open = get_executable._open_url
@@ -593,7 +700,7 @@ class ToolRecoveryTests(unittest.TestCase):
         original_fetch = get_executable._fetch_release_asset
         original_download = get_executable._download_verified
         original_smoke = get_executable._startup_failure
-        get_executable._fetch_release_asset = lambda repo, keyword: (
+        get_executable._fetch_release_asset = lambda repo, keyword, asset_prefix=None: (
             "https://example/bundle.zip",
             "sha256",
             "0" * 64,
@@ -692,7 +799,7 @@ class ToolRecoveryTests(unittest.TestCase):
         original_fetch = get_executable._fetch_release_asset
         original_download = get_executable._download_verified
         original_smoke = get_executable._startup_failure
-        get_executable._fetch_release_asset = lambda repo, keyword: (
+        get_executable._fetch_release_asset = lambda repo, keyword, asset_prefix=None: (
             "https://example/bundle.zip",
             "sha256",
             "0" * 64,
@@ -754,6 +861,7 @@ class ToolResolutionTests(unittest.TestCase):
         bundled = base_dir / "resources" / "bin" / system
         bundled.mkdir(parents=True)
         (bundled / exe_names["7z"]).write_bytes(b"7z")
+        (bundled / get_executable._sevenzip_library_name(system)).write_bytes(b"lib")
         meipass = self.tmp / "meipass"
 
         found, missing, rows, _bin_dir = self._locate_with(
@@ -839,6 +947,8 @@ class ToolResolutionTests(unittest.TestCase):
         for filename in names.values():
             (persistent / filename).write_bytes(b"stale")
             (bundled / filename).write_bytes(b"good")
+        for root in (persistent, bundled):
+            (root / get_executable._sevenzip_library_name(system)).write_bytes(b"lib")
 
         original_base = get_executable._get_base_dir
         get_executable._get_base_dir = lambda: base_dir
@@ -890,6 +1000,8 @@ class ToolResolutionTests(unittest.TestCase):
         for filename in names.values():
             (persistent / filename).write_bytes(b"stale")
             (bundled / filename).write_bytes(b"good")
+        for root in (persistent, bundled):
+            (root / get_executable._sevenzip_library_name(system)).write_bytes(b"lib")
 
         prepared = set()
 
@@ -948,64 +1060,93 @@ class StartupCheckTests(unittest.TestCase):
     def _completed(self, returncode, stdout="", stderr=""):
         return mock.Mock(returncode=returncode, stdout=stdout, stderr=stderr)
 
-    def test_zero_exit_passes(self):
+    @staticmethod
+    def _protocol(**overrides):
+        return json.dumps({"v": 1, "report_v": 2, "version": "0.9.0", **overrides})
+
+    @staticmethod
+    def _bridge_protocol(**overrides):
+        return json.dumps(
+            {
+                "v": 1,
+                "tool": "7zbridge",
+                "report_v": 1,
+                "library_version": "26.07",
+                **overrides,
+            }
+        )
+
+    def test_bridge_protocol_passes(self):
         with mock.patch.object(
             get_executable,
             "run",
-            return_value=self._completed(0, stdout="7-Zip (z) 26.06"),
-        ):
-            self.assertIsNone(get_executable._startup_failure("7zz"))
+            return_value=self._completed(0, stdout=self._bridge_protocol()),
+        ) as mocked:
+            self.assertIsNone(get_executable._startup_failure("7zbridge"))
+        self.assertEqual(mocked.call_args.args[0][1:], ["--protocol"])
 
-    def test_output_passes_even_with_error_code(self):
+    def test_fastgmad_protocol_passes(self):
         with mock.patch.object(
-            get_executable, "run", return_value=self._completed(2, stdout="FastGMAD")
-        ):
+            get_executable,
+            "run",
+            return_value=self._completed(0, stdout=self._protocol()),
+        ) as mocked:
             self.assertIsNone(get_executable._startup_failure("fastgmad"))
+        self.assertEqual(mocked.call_args.args[0][1:], ["--protocol"])
 
-    def test_wrong_output_does_not_pass(self):
+    def test_fastgmad_protocol_rejects_old_or_malformed_output(self):
+        cases = (
+            self._completed(0, stdout="Fastgmad usage"),
+            self._completed(0, stdout="[]"),
+            self._completed(0, stdout=self._protocol(report_v=1)),
+            self._completed(0, stdout=self._protocol(v=True)),
+            self._completed(0, stdout=self._protocol(version=1)),
+        )
+        for result in cases:
+            with self.subTest(stdout=result.stdout):
+                with mock.patch.object(get_executable, "run", return_value=result):
+                    reason = get_executable._startup_failure("fastgmad")
+                self.assertIsNotNone(reason)
+
+    def test_fastgmad_protocol_crash_reports_exit_code(self):
         with mock.patch.object(
             get_executable,
             "run",
-            return_value=self._completed(0, stdout="not the right program"),
-        ):
-            self.assertEqual(
-                get_executable._startup_failure("7zz"),
-                "it did not identify itself as 7-Zip",
-            )
-        with mock.patch.object(
-            get_executable,
-            "run",
-            return_value=self._completed(2, stderr="some unrelated error"),
+            return_value=self._completed(-1073741795, stderr="crashed"),
         ):
             self.assertEqual(
                 get_executable._startup_failure("fastgmad"),
-                "it did not show fastgmad usage",
+                "it stopped right away with exit code -1073741795",
             )
 
-    def test_fastgmad_requires_usage_exit_code(self):
-        with mock.patch.object(
-            get_executable,
-            "run",
-            return_value=self._completed(0, stderr="Fastgmad usage"),
-        ):
-            self.assertEqual(
-                get_executable._startup_failure("fastgmad"),
-                "it stopped right away with exit code 0",
-            )
+    def test_wrong_bridge_output_does_not_pass(self):
+        cases = (
+            self._completed(0, stdout="not the right program"),
+            self._completed(0, stdout="[]"),
+            self._completed(0, stdout=self._bridge_protocol(report_v=2)),
+            self._completed(0, stdout=self._bridge_protocol(v=True)),
+            self._completed(0, stdout=self._bridge_protocol(library_version=None)),
+        )
+        for result in cases:
+            with self.subTest(stdout=result.stdout):
+                with mock.patch.object(get_executable, "run", return_value=result):
+                    reason = get_executable._startup_failure("7zbridge")
+                self.assertIsNotNone(reason)
 
     def test_silent_crash_reports_the_exit_code(self):
         with mock.patch.object(
             get_executable, "run", return_value=self._completed(-1073741795)
         ):
             self.assertEqual(
-                get_executable._startup_failure("7zz"),
+                get_executable._startup_failure("7zbridge"),
                 "it stopped right away with exit code -1073741795",
             )
 
     def test_unstartable_binary_reports_its_own_reason(self):
         with mock.patch.object(get_executable, "run", side_effect=PermissionError):
             self.assertEqual(
-                get_executable._startup_failure("7zz"), "it could not be started"
+                get_executable._startup_failure("7zbridge"),
+                "it could not be started",
             )
 
     def test_timeout_reports_its_own_reason(self):
@@ -1017,7 +1158,7 @@ class StartupCheckTests(unittest.TestCase):
 
         with mock.patch.object(get_executable, "run", side_effect=fail):
             self.assertEqual(
-                get_executable._startup_failure("7zz"),
+                get_executable._startup_failure("7zbridge"),
                 "it did not finish starting up",
             )
 

@@ -1,12 +1,16 @@
 import importlib.metadata
+import json
 import platform
-import re
 import subprocess
 from datetime import UTC, datetime
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-SEVEN_ZIP_NAME = {"Windows": "7zz.exe", "Linux": "7zz", "Darwin": "7zz"}
+SEVEN_ZIP_NAME = {
+    "Windows": "7zbridge.exe",
+    "Linux": "7zbridge",
+    "Darwin": "7zbridge",
+}
 FASTGMAD_NAME = {
     "Windows": "fastgmad.exe",
     "Linux": "fastgmad",
@@ -19,17 +23,19 @@ def seven_zip_banner():
     binary = ROOT / "resources" / "bin" / system / SEVEN_ZIP_NAME[system]
     try:
         result = subprocess.run(
-            [str(binary), "--help"],
+            [str(binary), "--protocol"],
             capture_output=True,
             text=True,
-            check=True,
+            check=False,
             timeout=10,
         )
-    except OSError, subprocess.SubprocessError:
+        protocol = json.loads(result.stdout)
+    except OSError, subprocess.SubprocessError, ValueError:
         return "7-Zip N/A"
-    first_line = next((line for line in result.stdout.splitlines() if line.strip()), "")
-    match = re.search(r"\d+(?:\.\d+)+", first_line)
-    return f"7-Zip {match.group(0) if match else 'N/A'}"
+    version = protocol.get("library_version") if isinstance(protocol, dict) else None
+    if result.returncode != 0 or not isinstance(version, str) or not version:
+        return "7-Zip N/A"
+    return f"7-Zip {version}"
 
 
 def fastgmad_banner():

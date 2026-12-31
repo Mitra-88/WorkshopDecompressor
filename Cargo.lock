@@ -698,6 +698,7 @@ dependencies = [
  "flamegraph",
  "log",
  "owo-colors",
+ "serde_json",
  "vergen-gitcl",
 ]
 

@@ -60,7 +60,7 @@ def run_archive_workload(workload_id, tools):
     os.chdir(work)
     try:
         summary = extract_archives.run_archive_extraction(
-            seven_zip_path=tools["paths"]["seven_zip"]
+            seven_zip_path=tools["paths"]["sevenzip_bridge"]
         )
     finally:
         os.chdir(old_cwd)
@@ -96,7 +96,7 @@ def _require_fixtures_and_core(testcase):
 
 
 def _skip_if_tools_missing(testcase, paths):
-    for name in ("seven_zip", "fastgmad"):
+    for name in ("seven_zip", "sevenzip_bridge", "fastgmad"):
         if not Path(paths[name]).is_file():
             testcase.skipTest(f"bundled tool unavailable: {name}")
 
@@ -471,44 +471,25 @@ class AddonOutputValidationTests(unittest.TestCase):
         self.fail("no extracted payload file found")
 
     def test_valid_tiny_gma_run_passes(self):
+        self.assertIs(self.capabilities.get("fastgmad_report_v2"), True)
         result = self.validate()
-        if self.capabilities.get("fastgmad_summary_v1"):
-            self.assertEqual(result["status"], "ok")
-            self.assertEqual(result["expected_warnings"], {})
-            self.assertEqual(result["observed_warnings"], {})
-        else:
-            self.assertEqual(result["status"], "ok_with_expected_warnings")
-            self.assertEqual(
-                result["expected_warnings"], {"gma_checksum_unverified": 8}
-            )
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["expected_warnings"], {})
+        self.assertEqual(result["observed_warnings"], {})
         self.assertEqual(result["files"], 8)
         self.assertEqual(result["reasons"], [])
 
-    def test_old_fastgmad_capability_requires_unverified_warning(self):
-        capabilities = {"fastgmad_summary_v1": False, "strict_supported": False}
-        old_style = copy.deepcopy(self.summary)
-        old_style["warnings"] = []
-        old_style["warned"] = 8
-        old_style["succeeded"] = self.summary["gma_processed"] - 8
-        result = self.validate(summary=old_style, capabilities=capabilities)
-        self.assertEqual(result["status"], "wrong_warning", result)
-        self.assertIn("missing_expected_warnings", result["reasons"])
-        self.assertEqual(result["expected_warnings"], {"gma_checksum_unverified": 8})
-
-        summary = copy.deepcopy(old_style)
+    def test_unexpected_warning_is_reported_wrong_warning(self):
+        summary = copy.deepcopy(self.summary)
         summary["warnings"] = [
-            {
-                "file": f"single_{index}.gma",
-                "message": "Checksums were not verified because this fastgmad build does not report them.",
-            }
-            for index in range(8)
+            {"file": "single_0.gma", "message": "Checksums were not verified."}
         ]
-        summary["warned"] = 8
-        summary["succeeded"] = summary["gma_processed"] - 8
-        result = self.validate(summary=summary, capabilities=capabilities)
-        self.assertEqual(result["status"], "ok_with_expected_warnings", result)
-        self.assertEqual(result["observed_warnings"], {"gma_checksum_unverified": 8})
-        self.assertEqual(result["expected_warnings"], {"gma_checksum_unverified": 8})
+        summary["warned"] = 1
+        summary["succeeded"] = summary["gma_processed"]
+        result = self.validate(summary=summary)
+        self.assertEqual(result["status"], "wrong_warning", result)
+        self.assertIn("unexpected_warnings", result["reasons"])
+        self.assertEqual(result["expected_warnings"], {})
 
     def test_same_size_corrupted_gma_output(self):
         path = self.payload_file()
@@ -631,6 +612,7 @@ class VolumeOutputValidationTests(unittest.TestCase):
             }
             bench_fixtures.ensure_fixtures(tools["cache"], ["volume"], paths)
             capabilities = bench_fixtures.collect_tool_capabilities(paths)
+            self.assertIs(capabilities["fastgmad_report_v2"], True)
             old_cwd = os.getcwd()
             try:
                 work, summary = run_addon_workload("volume", tools)
@@ -639,31 +621,23 @@ class VolumeOutputValidationTests(unittest.TestCase):
             result = bench_fixtures.validate_output(
                 "volume", work, summary, capabilities
             )
-            summary_v1 = capabilities.get("fastgmad_summary_v1")
-            expected = {} if summary_v1 else {"gma_checksum_unverified": 75}
+            expected = {}
             self.assertEqual(result["expected_warnings"], expected)
             self.assertEqual(result["observed_warnings"], expected)
-            expected_status = "ok" if summary_v1 else "ok_with_expected_warnings"
-            self.assertEqual(result["status"], expected_status, result)
+            self.assertEqual(result["status"], "ok", result)
             self.assertEqual(result["files"], 75)
             self.assertEqual(len(summary["failures"]), 0)
 
             mutated = copy.deepcopy(summary)
-            if mutated["warnings"]:
-                mutated["warnings"] = mutated["warnings"][1:]
-            else:
-                mutated["warnings"] = [
-                    {"file": "unexpected.gma", "message": "checksum mismatch"}
-                ]
+            mutated["warnings"] = [
+                {"file": "unexpected.gma", "message": "checksum mismatch"}
+            ]
             mutated["warned"] = len(mutated["warnings"])
             result = bench_fixtures.validate_output(
                 "volume", work, mutated, capabilities
             )
             self.assertEqual(result["status"], "wrong_warning")
-            if summary_v1:
-                self.assertIn("unexpected_warnings", result["reasons"])
-            else:
-                self.assertIn("warning_counts_mismatch", result["reasons"])
+            self.assertIn("unexpected_warnings", result["reasons"])
             self.assertIn("summary_warned_mismatch", result["reasons"])
 
 

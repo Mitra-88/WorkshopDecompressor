@@ -17,6 +17,10 @@ ROOT = Path(__file__).resolve().parents[1]
 TEST_DIR = ROOT / "tests"
 EXISTING_MODULES = (
     "test_sevenzip_detection.py",
+    "test_extraction_report.py",
+    "test_gma_index.py",
+    "test_verify_outputs.py",
+    "test_legacy_bin.py",
     "test_concurrency.py",
     "test_no_color.py",
     "test_tool_recovery.py",

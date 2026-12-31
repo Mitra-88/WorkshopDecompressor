@@ -46,7 +46,7 @@ uv run python scripts/freeze_tool_versions.py
 uv run pyinstaller --noconfirm --onefile --console --strip --name "WorkshopDecompressor" --clean --optimize 2 --add-data "build_commit.txt:." --add-data "build_tools.txt:." --add-data "build_date.txt:." --add-data "resources/bin/Linux:resources/bin/Linux" --paths . "main.py"
 ```
 
-Replace `Linux` with `Darwin` for macOS. Linux and macOS builds need `7zz` and `fastgmad` under `resources/bin/<OS>`.
+Replace `Linux` with `Darwin` for macOS. Linux and macOS builds need `fastgmad` and the 7-Zip bridge bundle (`7zbridge` plus `7z.so`) under `resources/bin/<OS>`; `7zz` is kept for archive fixture creation and benchmarks.
 
 > [!NOTE]
 > The Linux and macOS commands omit `--version-file` and `--icon` because those options are Windows-specific in this workflow. They also add `--strip` to reduce the executable size.

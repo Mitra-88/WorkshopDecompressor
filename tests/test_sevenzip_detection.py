@@ -39,8 +39,69 @@ SEVEN_ZIP = (
     / "resources"
     / "bin"
     / SYSTEM
+    / ("7zbridge.exe" if SYSTEM == "Windows" else "7zbridge")
+)
+SEVEN_ZIP_CLI = (
+    PROJECT_ROOT
+    / "resources"
+    / "bin"
+    / SYSTEM
     / ("7zz.exe" if SYSTEM == "Windows" else "7zz")
 )
+
+
+def write_test_gma(path, files):
+    """Write a GMA v3 file for (name, data, crc) tuples."""
+    header = bytearray(
+        b"GMAD"
+        + bytes([3])
+        + (0).to_bytes(8, "little")
+        + (0).to_bytes(8, "little")
+        + b"\x00"
+    )
+    header += b"Title\x00{}\x00Author\x00"
+    header += (1).to_bytes(4, "little")
+    for number, (name, data, crc) in enumerate(files, 1):
+        header += number.to_bytes(4, "little")
+        header += name.encode("utf-8") + b"\x00"
+        header += len(data).to_bytes(8, "little")
+        header += (crc & 0xFFFFFFFF).to_bytes(4, "little")
+    header += (0).to_bytes(4, "little")
+    Path(path).write_bytes(bytes(header) + b"".join(data for _, data, _ in files))
+
+
+def gma_report(entries, **summary_overrides):
+    """Build a fastgmad report dict from (name, data, crc) tuples plus overrides."""
+    report_entries = []
+    for index, item in enumerate(entries):
+        name = item["name"]
+        data = item["data"]
+        crc = item.get("crc")
+        report_entries.append(
+            {
+                "index": index,
+                "path": item.get("path", name),
+                "output": item.get("output", name),
+                "declared_size": item.get("declared_size", len(data)),
+                "written": item.get("written", len(data)),
+                "crc_expected": item.get("crc_expected", crc or None),
+                "crc_actual": item.get("crc_actual", crc or None),
+                "crc_status": item.get("crc_status", "match" if crc else "unrecorded"),
+                "status": item.get("status", "ok"),
+            }
+        )
+    summary = {
+        "entries": len(report_entries),
+        "bad_names": sum(1 for item in report_entries if item["status"] == "bad_name"),
+        "crc_checked": sum(
+            1 for item in report_entries if item["crc_expected"] is not None
+        ),
+        "crc_mismatch": sum(
+            1 for item in report_entries if item["crc_status"] == "mismatch"
+        ),
+    }
+    summary.update(summary_overrides)
+    return {"v": 2, "tool": "fastgmad", "entries": report_entries, "summary": summary}
 
 
 class SevenZipDetectionTests(unittest.TestCase):
@@ -52,28 +113,6 @@ class SevenZipDetectionTests(unittest.TestCase):
     def tearDown(self):
         os.chdir(self._old_cwd)
         shutil.rmtree(self.tmp, ignore_errors=True)
-
-    def test_sevenzip_warning_code_one_reports_warning(self):
-        bin_copy = self.tmp / "Partial.bin"
-        bin_copy.write_bytes(b"anything")
-        (self.tmp / "Extracted-Bin").mkdir()
-
-        original = extract_addons.run_sevenzip_extraction
-
-        def fake_run(path, archive, output):
-            (output / "file.txt").write_text("x")
-            return True, "warning", 1, "some items had errors"
-
-        extract_addons.run_sevenzip_extraction = fake_run
-        try:
-            outcome = extract_addons.extract_bin_file(bin_copy, "unused")
-        finally:
-            extract_addons.run_sevenzip_extraction = original
-
-        self.assertTrue(outcome["success"])
-        self.assertEqual(outcome["returncode"], 1)
-        self.assertIn("7-Zip reported", outcome["warning"])
-        self.assertIn("incomplete", outcome["warning"])
 
     def test_archive_warning_code_one_reports_warning(self):
         archive_copy = self.tmp / "Partial.zip"
@@ -102,15 +141,16 @@ class SevenZipDetectionTests(unittest.TestCase):
         bin_copy = self.tmp / "Legacy-Addon.bin"
         bin_copy.write_bytes((FIXTURE_DIR / "Legacy-Addon.bin").read_bytes())
 
-        outcome = extract_addons.extract_bin_file(bin_copy, str(SEVEN_ZIP))
+        outcome = extract_addons.extract_bin_file(bin_copy)
 
         self.assertTrue(outcome["success"], outcome["error"])
-        self.assertEqual(outcome["returncode"], 2)
+        self.assertIsNone(outcome["returncode"])
         self.assertIsNone(outcome["warning"])
         extracted_dir = next(self.tmp.glob("Extracted-Bin*"))
         extracted_files = [p for p in extracted_dir.iterdir() if p.is_file()]
-        self.assertTrue(extracted_files)
-        self.assertTrue(all(p.stat().st_size > 0 for p in extracted_files))
+        self.assertEqual(len(extracted_files), 1)
+        self.assertEqual(extracted_files[0].name, "Legacy-Addon")
+        self.assertEqual(extracted_files[0].read_bytes()[:4], b"GMAD")
 
     def test_garbage_bin_reports_failure(self):
         bin_copy = self.tmp / "Garbage.bin"
@@ -401,21 +441,16 @@ class SafeExtractionTests(unittest.TestCase):
         self.assertFalse(outcome["success"])
         self.assertIn("Strict mode", outcome["error"])
 
-    def test_empty_stderr_is_a_failure(self):
-        self.assertFalse(utils._is_fatal(0, ""))
-        self.assertTrue(utils._is_fatal(1, ""))
-        self.assertTrue(utils._is_fatal(2, ""))
-
     def test_legacy_bin_trailing_data_is_a_quiet_success(self):
         bin_copy = self.tmp / "Legacy-Addon.bin"
         bin_copy.write_bytes((FIXTURE_DIR / "Legacy-Addon.bin").read_bytes())
 
-        outcome = extract_addons.extract_bin_file(bin_copy, str(SEVEN_ZIP))
+        outcome = extract_addons.extract_bin_file(bin_copy)
         self.assertTrue(outcome["success"], outcome["error"])
         self.assertIsNone(outcome["warning"])
 
         utils.strict_mode = True
-        strict_outcome = extract_addons.extract_bin_file(bin_copy, str(SEVEN_ZIP))
+        strict_outcome = extract_addons.extract_bin_file(bin_copy)
         self.assertTrue(strict_outcome["success"], strict_outcome["error"])
         self.assertIsNone(strict_outcome["warning"])
 
@@ -524,92 +559,187 @@ class SafeExtractionTests(unittest.TestCase):
         self.assertEqual(summary["failed"], 1)
         self.assertEqual(second["found"], 0)
 
-    @staticmethod
-    def _status(**fields):
-        base = {
-            "v": 1,
-            "entries": 2,
-            "bad_names": 0,
-            "crc_checked": 2,
-            "crc_mismatch": 0,
-        }
-        return json.dumps({**base, **fields})
-
-    def _gma_outcome(self, returncode=0, stdout="", stderr=""):
+    def _run_gma_report(
+        self,
+        report,
+        files,
+        *,
+        returncode=0,
+        stderr="",
+        write_report=True,
+        disk_data=None,
+        seen=None,
+    ):
         gma = self.tmp / "a.gma"
-        gma.write_bytes(b"GMAD")
+        write_test_gma(gma, files)
+        disk_data = disk_data or {}
 
         def fake_run(command, **kwargs):
-            return subprocess.CompletedProcess(command, returncode, stdout, stderr)
+            if seen is not None:
+                seen["command"] = command
+            out = Path(command[command.index("-out") + 1])
+            if write_report and isinstance(report, dict):
+                for index, entry in enumerate(report.get("entries", [])):
+                    if (
+                        index >= len(files)
+                        or not isinstance(entry, dict)
+                        or "output" not in entry
+                    ):
+                        continue
+                    data = disk_data.get(index, files[index][1])
+                    target = out / entry["output"]
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_bytes(data)
+                (out / "addon.json").write_text("{}", encoding="utf-8")
+            if write_report:
+                report_path = Path(command[command.index("--report") + 1])
+                if isinstance(report, str):
+                    report_path.write_text(report, encoding="utf-8")
+                else:
+                    report_path.write_text(json.dumps(report), encoding="utf-8")
+            return subprocess.CompletedProcess(command, returncode, "", stderr)
 
         original = extract_addons.run
         extract_addons.run = fake_run
         try:
-            return extract_addons.extract_gma_file(gma, "unused")
+            return extract_addons.extract_gma_file(gma, "fastgmad")
         finally:
             extract_addons.run = original
 
-    def test_fastgmad_status_line_outcomes(self):
-        clean = self._gma_outcome(stdout=self._status())
-        self.assertTrue(clean["success"])
+    def test_fastgmad_report_outcomes(self):
+        data = b"hello"
+        crc = zlib.crc32(data) & 0xFFFFFFFF
+        files = [("a.txt", data, crc)]
+
+        clean = self._run_gma_report(
+            gma_report([{"name": "a.txt", "data": data, "crc": crc}]), files
+        )
+        self.assertTrue(clean["success"], clean["error"])
         self.assertIsNone(clean["warning"])
 
-        mismatch = self._gma_outcome(stdout=self._status(crc_mismatch=1))
-        self.assertTrue(mismatch["success"])
+        bad = b"HELLO"
+        bad_crc = zlib.crc32(bad) & 0xFFFFFFFF
+        mismatch = self._run_gma_report(
+            gma_report(
+                [
+                    {
+                        "name": "a.txt",
+                        "data": data,
+                        "crc": crc,
+                        "crc_actual": bad_crc,
+                        "crc_status": "mismatch",
+                    }
+                ]
+            ),
+            files,
+            disk_data={0: bad},
+        )
+        self.assertTrue(mismatch["success"], mismatch["error"])
         self.assertIn("did not match", mismatch["warning"])
 
-        bad_names = self._gma_outcome(stdout=self._status(bad_names=1))
-        self.assertTrue(bad_names["success"])
-        self.assertIsNone(bad_names["warning"])
+        bad_names = self._run_gma_report(
+            gma_report(
+                [
+                    {
+                        "name": "../bad",
+                        "path": "../bad",
+                        "output": "badnames/0.unk",
+                        "data": data,
+                        "crc": 0,
+                        "status": "bad_name",
+                    }
+                ]
+            ),
+            [("../bad", data, 0)],
+        )
+        self.assertTrue(bad_names["success"], bad_names["error"])
+        self.assertIn("badnames/", bad_names["warning"])
 
-        empty = self._gma_outcome(stdout=self._status(entries=0, crc_checked=0))
-        self.assertTrue(empty["success"])
+        empty = self._run_gma_report(gma_report([]), [])
+        self.assertTrue(empty["success"], empty["error"])
         self.assertIsNone(empty["warning"])
 
-        failed = self._gma_outcome(returncode=1, stderr="Einvalid GMA file")
+        failed = self._run_gma_report(
+            gma_report([{"name": "a.txt", "data": data, "crc": crc}]),
+            files,
+            returncode=1,
+            stderr="Einvalid GMA file",
+        )
         self.assertFalse(failed["success"])
         self.assertIn("invalid GMA file", failed["error"])
 
-    def test_old_fastgmad_without_status_line_warns(self):
-        cases = (
-            "",
-            "not json",
-            "[]",
-            self._status(v=2),
-            json.dumps({"v": 1, "entries": 2}),
+    def test_missing_or_invalid_fastgmad_report_fails(self):
+        data = b"hello"
+        crc = zlib.crc32(data) & 0xFFFFFFFF
+        files = [("a.txt", data, crc)]
+        report = gma_report([{"name": "a.txt", "data": data, "crc": crc}])
+        cases = [
+            (False, report),
+            (True, ""),
+            (True, "not json"),
+            (True, "[]"),
+            (True, {**report, "v": 1}),
+            (True, {**report, "entries": [{"index": 0}]}),
+        ]
+        for write_report, payload in cases:
+            with self.subTest(write_report=write_report, payload=payload):
+                outcome = self._run_gma_report(
+                    payload, files, write_report=write_report
+                )
+                self.assertFalse(outcome["success"])
+                self.assertIn("valid extraction report", outcome["error"])
+
+    def test_verification_failure_is_reported(self):
+        data = b"hello"
+        crc = zlib.crc32(data) & 0xFFFFFFFF
+        outcome = self._run_gma_report(
+            gma_report([{"name": "a.txt", "data": data, "crc": crc}]),
+            [("a.txt", data, crc)],
+            disk_data={0: b"HELLO"},
         )
 
-        for stdout in cases:
-            with self.subTest(stdout=stdout):
-                outcome = self._gma_outcome(stdout=stdout)
-                self.assertTrue(outcome["success"])
-                self.assertIn("Checksums were not verified", outcome["warning"])
+        self.assertFalse(outcome["success"])
+        self.assertIn("could not be verified", outcome["error"])
+        self.assertIn("verification_mismatch", outcome["error"])
 
     def test_strict_mode_passes_strict_and_fails_a_crc_warning(self):
         utils.strict_mode = True
         seen = {}
+        data = b"hello"
+        crc = zlib.crc32(data) & 0xFFFFFFFF
+        bad = b"HELLO"
+        bad_crc = zlib.crc32(bad) & 0xFFFFFFFF
+        report = gma_report(
+            [
+                {
+                    "name": "a.txt",
+                    "data": data,
+                    "crc": crc,
+                    "crc_actual": bad_crc,
+                    "crc_status": "mismatch",
+                }
+            ]
+        )
 
-        def fake_run(command, **kwargs):
-            seen["command"] = command
-            return subprocess.CompletedProcess(
-                command, 0, self._status(crc_mismatch=1), ""
+        with mock.patch.object(extract_addons, "_strict_supported", return_value=True):
+            outcome = self._run_gma_report(
+                report,
+                [("a.txt", data, crc)],
+                disk_data={0: bad},
+                seen=seen,
             )
-
-        original = extract_addons.run
-        extract_addons.run = fake_run
-        try:
-            with mock.patch.object(
-                extract_addons, "_strict_supported", return_value=True
-            ):
-                gma = self.tmp / "a.gma"
-                gma.write_bytes(b"GMAD")
-                outcome = extract_addons.extract_gma_file(gma, "fastgmad")
-        finally:
-            extract_addons.run = original
 
         self.assertFalse(outcome["success"])
         self.assertIn("Strict mode", outcome["error"])
         self.assertIn("--strict", seen["command"])
+        self.assertIn("--report", seen["command"])
+
+    def test_addon_extraction_requires_only_fastgmad(self):
+        summary = extract_addons.run_addon_extraction({"fastgmad": "unused"})
+
+        self.assertEqual(summary["failed"], 0)
+        with self.assertRaises(RuntimeError):
+            extract_addons.run_addon_extraction({"7z": "unused"})
 
 
 class RegressionFixTests(unittest.TestCase):
@@ -763,37 +893,51 @@ class RegressionFixTests(unittest.TestCase):
         ):
             self.assertTrue(utils._tar_is_complete(archive, out))
 
-    def test_complete_tar_with_fatal_7zip_exit_fails(self):
+    def test_bridge_process_failure_fails(self):
         archive = self._make_tar("fatal.tar", [("f.txt", b"hello")])
         out = self.tmp / "out-fatal-tar"
         out.mkdir()
-        (out / "f.txt").write_bytes(b"hello")
         with mock.patch.object(
             utils,
-            "_sevenzip_pass",
-            return_value=(2, "ERROR: Cannot create symbolic link"),
+            "_run_bridge_once",
+            return_value=(
+                None,
+                None,
+                2,
+                "7zbridge exited with code 2 without a valid report.",
+            ),
         ):
-            ok, kind, _code, message = run_sevenzip_extraction(
+            ok, kind, code, message = run_sevenzip_extraction(
                 str(SEVEN_ZIP), archive, out
             )
-        self.assertFalse(ok, (kind, message))
+        self.assertFalse(ok)
+        self.assertIsNone(kind)
+        self.assertEqual(code, 2)
+        self.assertIn("without a valid report", message)
 
-    def test_validated_zip_with_fatal_7zip_exit_fails(self):
+    def test_missing_bridge_report_fails(self):
         archive = self.tmp / "fatal.zip"
         with zipfile.ZipFile(archive, "w", zipfile.ZIP_STORED) as bundle:
             bundle.writestr("f.txt", b"hello")
         out = self.tmp / "out-fatal-zip"
         out.mkdir()
-        (out / "f.txt").write_bytes(b"hello")
         with mock.patch.object(
             utils,
-            "_sevenzip_pass",
-            return_value=(2, "ERROR: Cannot create symbolic link"),
+            "_run_bridge_once",
+            return_value=(
+                None,
+                None,
+                0,
+                "7zbridge did not write a valid extraction report. missing",
+            ),
         ):
-            ok, kind, _code, message = run_sevenzip_extraction(
+            ok, kind, code, message = run_sevenzip_extraction(
                 str(SEVEN_ZIP), archive, out
             )
-        self.assertFalse(ok, (kind, message))
+        self.assertFalse(ok)
+        self.assertIsNone(kind)
+        self.assertEqual(code, 0)
+        self.assertIn("valid extraction report", message)
 
     def test_streamed_zip_entry_checks_extracted_output(self):
         class Unseekable(io.RawIOBase):
@@ -828,23 +972,6 @@ class RegressionFixTests(unittest.TestCase):
         (out / "f0.bin").unlink()
         state, _reason = utils._zip_verdict(archive, out)
         self.assertEqual(state, "damaged")
-
-    def test_empty_stderr_exit_one_is_fatal_in_pipeline(self):
-        with mock.patch.object(
-            utils,
-            "run_tracked",
-            return_value=subprocess.CompletedProcess(["7zz"], 1, "", ""),
-        ):
-            code, message = utils._sevenzip_pass("7zz", "a.7z", self.tmp)
-            self.assertEqual(code, 1)
-            self.assertEqual(message, "")
-            self.assertTrue(utils._is_fatal(code, message))
-            ok, kind, returncode, _ = run_sevenzip_extraction(
-                "7zz", self.tmp / "a.7z", self.tmp
-            )
-        self.assertFalse(ok)
-        self.assertIsNone(kind)
-        self.assertEqual(returncode, 1)
 
     def test_archive_name_starting_with_dash_is_extracted(self):
         archive = self.tmp / "-x.zip"
@@ -1013,21 +1140,6 @@ class RegressionFixTests(unittest.TestCase):
 
         self.assertFalse(empty.exists())
         self.assertTrue((self.tmp / "Failed-Extracts" / "bad.gma").is_file())
-
-    def test_fastgmad_summary_rejects_boolean_and_float_version(self):
-        base = {
-            "v": 1,
-            "entries": 1,
-            "bad_names": 0,
-            "crc_checked": 1,
-            "crc_mismatch": 0,
-        }
-        for value in (True, 1.0):
-            with self.subTest(value=value):
-                data = dict(base, v=value)
-                self.assertIsNone(
-                    extract_addons._read_fastgmad_summary(json.dumps(data))
-                )
 
     def test_strict_probe_is_bounded_and_does_not_cache_timeout(self):
         path = "probe-fastgmad-timeout-case"
@@ -1738,7 +1850,7 @@ class RegressionFixTests(unittest.TestCase):
     def test_empty_7z_archive_is_valid(self):
         (self.tmp / "dummy.txt").write_text("x", encoding="utf-8")
         result = subprocess.run(
-            [str(SEVEN_ZIP), "a", "empty.7z", "-x!dummy.txt"],
+            [str(SEVEN_ZIP_CLI), "a", "empty.7z", "-x!dummy.txt"],
             cwd=self.tmp,
             capture_output=True,
             check=False,
@@ -1851,7 +1963,7 @@ class RegressionFixTests(unittest.TestCase):
         ok, kind, code, message = run_sevenzip_extraction(str(SEVEN_ZIP), archive, out)
         if platform.system() == "Windows":
             self.assertFalse(ok)
-            self.assertIn("7-Zip could not extract it", message)
+            self.assertIn("link", message.lower())
         else:
             self.assertTrue(ok, (kind, code, message))
             self.assertTrue((out / "link").is_symlink())

@@ -11,6 +11,7 @@ import threading
 import time
 import types
 import unittest
+import zlib
 from pathlib import Path
 from unittest import mock
 
@@ -425,23 +426,29 @@ class CommandThreadTests(unittest.TestCase):
         os.chdir(self._old_cwd)
         shutil.rmtree(self.tmp, ignore_errors=True)
 
-    def test_sevenzip_pass_passes_mmt(self):
+    def test_bridge_passes_threads_and_uses_expected_arguments(self):
         calls = []
 
         def fake_run(command, **kwargs):
             calls.append((command, kwargs))
-            return subprocess.CompletedProcess(command, 0, "", "")
+            return subprocess.CompletedProcess(command, 2, "", "no report")
 
         original = utils.run_tracked
         utils.run_tracked = fake_run
         try:
-            utils._sevenzip_pass("7zz.exe", Path("a.7z"), Path("out"), threads=3)
-            utils._sevenzip_pass("7zz.exe", Path("a.zip"), Path("out"))
+            utils.run_sevenzip_extraction(
+                "7zbridge.exe", Path("a.7z"), Path("out"), threads=3
+            )
+            utils.run_sevenzip_extraction("7zbridge.exe", Path("a.zip"), Path("out"))
         finally:
             utils.run_tracked = original
 
-        self.assertIn("-mmt3", calls[0][0])
-        self.assertIn("-mmt1", calls[1][0])
+        first = calls[0][0]
+        self.assertIn("--threads", first)
+        self.assertEqual(first[first.index("--threads") + 1], "3")
+        self.assertIn("--report", first)
+        second = calls[1][0]
+        self.assertEqual(second[second.index("--threads") + 1], "1")
         self.assertEqual(calls[0][1]["stdin"], utils.DEVNULL)
 
     def test_extract_archive_forwards_threads(self):
@@ -469,25 +476,60 @@ class CommandThreadTests(unittest.TestCase):
 
     def test_fastgmad_is_capped_at_one_io_thread(self):
         gma = self.tmp / "a.gma"
-        gma.write_bytes(b"GMAD")
+        data = b"hello"
+        crc = zlib.crc32(data) & 0xFFFFFFFF
+        header = bytearray(
+            b"GMAD"
+            + bytes([3])
+            + (0).to_bytes(8, "little")
+            + (0).to_bytes(8, "little")
+            + b"\x00"
+        )
+        header += b"Title\x00{}\x00Author\x00"
+        header += (1).to_bytes(4, "little")
+        header += (1).to_bytes(4, "little")
+        header += b"a.txt\x00"
+        header += len(data).to_bytes(8, "little")
+        header += crc.to_bytes(4, "little")
+        header += (0).to_bytes(4, "little")
+        gma.write_bytes(bytes(header) + data)
         seen = {}
 
         def fake_run(command, **kwargs):
             seen["command"] = command
-            return subprocess.CompletedProcess(
-                command,
-                0,
+            out = Path(command[command.index("-out") + 1])
+            (out / "a.txt").write_bytes(data)
+            (out / "addon.json").write_text("{}", encoding="utf-8")
+            report_path = Path(command[command.index("--report") + 1])
+            report_path.write_text(
                 json.dumps(
                     {
-                        "v": 1,
-                        "entries": 1,
-                        "bad_names": 0,
-                        "crc_checked": 1,
-                        "crc_mismatch": 0,
+                        "v": 2,
+                        "tool": "fastgmad",
+                        "entries": [
+                            {
+                                "index": 0,
+                                "path": "a.txt",
+                                "output": "a.txt",
+                                "declared_size": len(data),
+                                "written": len(data),
+                                "crc_expected": crc,
+                                "crc_actual": crc,
+                                "crc_status": "match",
+                                "status": "ok",
+                            }
+                        ],
+                        "summary": {
+                            "entries": 1,
+                            "bad_names": 0,
+                            "crc_checked": 1,
+                            "crc_mismatch": 0,
+                        },
                     }
                 ),
-                "",
+                encoding="utf-8",
             )
+            return subprocess.CompletedProcess(command, 0, "", "")
 
         original = extract_addons.run
         extract_addons.run = fake_run

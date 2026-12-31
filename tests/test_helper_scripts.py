@@ -9,7 +9,7 @@ from unittest import mock
 
 from scripts import freeze_tool_versions, run_fast_tests
 
-SEVEN_ZIP_OUTPUT = "\n7-Zip (z) 26.06 (x64) : Copyright (c) 1999-2026 Igor Pavlov\n"
+SEVEN_ZIP_OUTPUT = '{"v":1,"tool":"7zbridge","report_v":1,"library_version":"26.07"}\n'
 FASTMGMAD_OUTPUT = "Fastgmad 0.8.0\nProfile release\nBuilt 2026-12-29 04:51:20 UTC\n"
 
 
@@ -55,7 +55,7 @@ class FreezeToolVersionsTests(unittest.TestCase):
 
         self.assertEqual(
             content,
-            "PyInstaller 6.0.0\nRich 15.0.0\n7-Zip 26.06\nFastgmad 0.8.0\n",
+            "PyInstaller 6.0.0\nRich 15.0.0\n7-Zip 26.07\nFastgmad 0.8.0\n",
         )
 
     def test_main_reports_unavailable_for_old_fastgmad_binary(self):

@@ -55,9 +55,26 @@ def _bundled_bin_dir(system):
 
 def _executables_for(system):
     return {
-        "7z": "7zz.exe" if system == "Windows" else "7zz",
+        "7z": "7zbridge.exe" if system == "Windows" else "7zbridge",
         "fastgmad": "fastgmad.exe" if system == "Windows" else "fastgmad",
     }
+
+
+def _sevenzip_library_name(system):
+    return "7z.dll" if system == "Windows" else "7z.so"
+
+
+def _tool_bundle_members(name, system):
+    if name == "7z":
+        return (
+            _executables_for(system)["7z"],
+            _sevenzip_library_name(system),
+        )
+    return (_executables_for(system)[name],)
+
+
+def _asset_prefix_for(name):
+    return "7zbridge-" if name == "7z" else None
 
 
 def _open_url(url, timeout):
@@ -82,7 +99,7 @@ def _matches_keyword(name, keywords):
     return any(keyword in lowered for keyword in keywords)
 
 
-def _fetch_release_asset(repo, system_keyword):
+def _fetch_release_asset(repo, system_keyword, asset_prefix=None):
     url = f"https://api.github.com/repos/{repo}/releases/tags/nightly"
 
     for attempt in range(_DOWNLOAD_RETRIES):
@@ -135,6 +152,7 @@ def _fetch_release_asset(repo, system_keyword):
         if isinstance(asset, dict)
         and isinstance(asset.get("name"), str)
         and _matches_keyword(asset["name"], system_keyword)
+        and (asset_prefix is None or asset["name"].startswith(asset_prefix))
     ]
 
     if len(matches) != 1:
@@ -336,9 +354,88 @@ def _infer_tool_name(exe_path):
     return None
 
 
+def _fastgmad_protocol(exe_path):
+    try:
+        result = run(
+            [str(exe_path), "--protocol"],
+            stdin=DEVNULL,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=_SMOKE_TEST_TIMEOUT,
+            check=False,
+        )
+    except SubprocessError:
+        return None, "it did not finish starting up"
+    except OSError:
+        return None, "it could not be started"
+
+    if result.returncode != 0:
+        return None, f"it stopped right away with exit code {result.returncode}"
+    try:
+        protocol = json.loads(result.stdout)
+    except ValueError:
+        return None, "it did not return a valid protocol handshake"
+    if (
+        not isinstance(protocol, dict)
+        or type(protocol.get("v")) is not int
+        or protocol.get("v") != 1
+        or type(protocol.get("report_v")) is not int
+        or protocol.get("report_v") != 2
+        or not isinstance(protocol.get("version"), str)
+    ):
+        return None, "it did not report the required extraction report protocol"
+    return protocol, None
+
+
+def _sevenzip_protocol(exe_path):
+    path = Path(exe_path)
+    command = [str(path), "--protocol"]
+    library = path.parent / _sevenzip_library_name(platform.system())
+    if library.is_file():
+        command += ["--library", str(library)]
+    try:
+        result = run(
+            command,
+            stdin=DEVNULL,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=_SMOKE_TEST_TIMEOUT,
+            check=False,
+        )
+    except SubprocessError:
+        return None, "it did not finish starting up"
+    except OSError:
+        return None, "it could not be started"
+    if result.returncode != 0:
+        return None, f"it stopped right away with exit code {result.returncode}"
+    try:
+        protocol = json.loads(result.stdout)
+    except ValueError:
+        return None, "it did not return a valid protocol handshake"
+    if (
+        not isinstance(protocol, dict)
+        or type(protocol.get("v")) is not int
+        or protocol.get("v") != 1
+        or type(protocol.get("report_v")) is not int
+        or protocol.get("report_v") != 1
+        or not isinstance(protocol.get("library_version"), str)
+    ):
+        return None, "it did not report the required 7-Zip bridge protocol"
+    return protocol, None
+
+
 def _startup_failure(exe_path, tool_name=None):
     tool_name = tool_name or _infer_tool_name(exe_path)
-    command = [str(exe_path)] if tool_name == "fastgmad" else [str(exe_path), "--help"]
+    if tool_name == "fastgmad":
+        _protocol, failure = _fastgmad_protocol(exe_path)
+        return failure
+    if tool_name == "7z":
+        _protocol, failure = _sevenzip_protocol(exe_path)
+        return failure
+
+    command = [str(exe_path)]
 
     try:
         result = run(
@@ -356,20 +453,6 @@ def _startup_failure(exe_path, tool_name=None):
         return "it could not be started"
 
     output = f"{result.stdout}\n{result.stderr}".lower()
-
-    if tool_name == "fastgmad":
-        if result.returncode == 2 and "fastgmad" in output:
-            return None
-        if result.returncode != 2:
-            return f"it stopped right away with exit code {result.returncode}"
-        return "it did not show fastgmad usage"
-
-    if tool_name == "7z":
-        if result.returncode == 0 and "7-zip" in output:
-            return None
-        if result.returncode != 0:
-            return f"it stopped right away with exit code {result.returncode}"
-        return "it did not identify itself as 7-Zip"
 
     if result.returncode == 0 and output.strip():
         return None
@@ -409,7 +492,6 @@ def _recover_missing_tools(missing, bin_dir, progress_factory=None):
         logger.warning("Cannot create %s (%s), skipping tool download.", bin_dir, exc)
         return {}
 
-    filenames = _executables_for(system)
     recovered = {}
 
     for name in missing:
@@ -419,7 +501,7 @@ def _recover_missing_tools(missing, bin_dir, progress_factory=None):
             continue
 
         logger.info("Looking up %s on the %s nightly release...", name, repo)
-        asset = _fetch_release_asset(repo, system_keyword)
+        asset = _fetch_release_asset(repo, system_keyword, _asset_prefix_for(name))
 
         if asset is None:
             continue
@@ -432,6 +514,8 @@ def _recover_missing_tools(missing, bin_dir, progress_factory=None):
             logger.warning("Cannot create a temporary download file (%s).", exc)
             continue
         temp_archive = Path(temp_name)
+        members = _tool_bundle_members(name, system)
+        extracted_paths = []
 
         try:
             logger.info("Downloading %s...", Path(url).name)
@@ -447,25 +531,34 @@ def _recover_missing_tools(missing, bin_dir, progress_factory=None):
                 continue
 
             logger.info("Checksum verified, extracting the tool...")
-            filename = filenames[name]
-
-            extracted = _extract_tool(temp_archive, filename, bin_dir / filename)
-            if extracted is False:
-                logger.warning(
-                    "The %s nightly bundle did not contain %s.", repo, filename
-                )
-                continue
-            if extracted is None:
-                logger.warning(
-                    "Could not extract %s from the %s nightly bundle.",
-                    filename,
-                    repo,
-                )
+            extract_failed = False
+            for filename in members:
+                destination = bin_dir / filename
+                extracted = _extract_tool(temp_archive, filename, destination)
+                if extracted is False:
+                    logger.warning(
+                        "The %s nightly bundle did not contain %s.", repo, filename
+                    )
+                    extract_failed = True
+                    break
+                if extracted is None:
+                    logger.warning(
+                        "Could not extract %s from the %s nightly bundle.",
+                        filename,
+                        repo,
+                    )
+                    extract_failed = True
+                    break
+                extracted_paths.append(destination)
+            if extract_failed:
+                for path in extracted_paths:
+                    _unlink_quiet(path)
                 continue
         finally:
             _unlink_quiet(temp_archive)
 
-        tool_path = bin_dir / filename
+        tool_path = bin_dir / members[0]
+        filename = members[0]
 
         try:
             os.chmod(tool_path, tool_path.stat().st_mode | stat.S_IEXEC)
@@ -485,10 +578,12 @@ def _recover_missing_tools(missing, bin_dir, progress_factory=None):
                 )
                 continue
             removal_error = None
-            try:
-                tool_path.unlink(missing_ok=True)
-            except OSError as exc:
-                removal_error = exc
+            for path in extracted_paths:
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError as exc:
+                    if removal_error is None:
+                        removal_error = exc
             if _is_cpu_failure_reason(failure):
                 if removal_error is None:
                     logger.warning(
@@ -579,14 +674,22 @@ def locate_executables(names=None):
             name: filename for name, filename in executables.items() if name in names
         }
 
+    def has_bundle(name, executable_path):
+        if not executable_path.is_file():
+            return False
+        if name == "7z":
+            library = executable_path.parent / _sevenzip_library_name(system)
+            return library.is_file()
+        return True
+
     for name, filename in executables.items():
         expected_path = bin_dir / filename
         full_path = expected_path
-        exists = full_path.is_file()
+        exists = has_bundle(name, full_path)
 
         if not exists and bundled_bin_dir is not None:
             bundled_path = bundled_bin_dir / filename
-            if bundled_path.is_file():
+            if has_bundle(name, bundled_path):
                 full_path = bundled_path
                 exists = True
 

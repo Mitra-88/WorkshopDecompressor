@@ -390,7 +390,7 @@ class CliFlowTests(unittest.TestCase):
             mock.patch.object(
                 cli.bench_fixtures,
                 "collect_tool_capabilities",
-                return_value={"fastgmad_summary_v1": True, "strict_supported": True},
+                return_value={"fastgmad_report_v2": True, "strict_supported": True},
             ),
             mock.patch.object(
                 cli.bench_fixtures,
@@ -680,7 +680,7 @@ class CliRegressionIntegrationTests(unittest.TestCase):
                     cli.bench_fixtures,
                     "collect_tool_capabilities",
                     return_value={
-                        "fastgmad_summary_v1": True,
+                        "fastgmad_report_v2": True,
                         "strict_supported": True,
                     },
                 )

@@ -389,7 +389,7 @@ def run_worker(core_dir, mode):
         pipeline = importlib.import_module(f"{package}.extract_archives")
         recorder = _install_plan_recorder(pipeline, mode, capacity, budget)
         summary = pipeline.run_archive_extraction(
-            seven_zip_path=str(binary_path("7zz"))
+            seven_zip_path=str(binary_path("7zbridge"))
         )
     else:
         raise ValueError(f"unknown worker mode: {mode}")

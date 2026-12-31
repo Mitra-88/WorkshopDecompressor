@@ -1077,11 +1077,8 @@ def _definition_parts(workload_id):
             "moved": 90,
             "directories_cleaned": 15,
             "failed": 0,
-            "succeeded_with_summary_v1": 75,
-            "warnings_with_summary_v1": {},
-            "warnings_without_summary_v1": {
-                "gma_checksum_unverified": 75,
-            },
+            "succeeded": 75,
+            "warnings": {},
             "addon_directories": 75,
             "output_files": 75,
             "extracted_bytes": sum(_VOLUME_SIZES),
@@ -1104,9 +1101,8 @@ def _definition_parts(workload_id):
             "moved": 8,
             "directories_cleaned": 0,
             "failed": 0,
-            "succeeded_with_summary_v1": 8,
-            "warnings_with_summary_v1": {},
-            "warnings_without_summary_v1": {"gma_checksum_unverified": 8},
+            "succeeded": 8,
+            "warnings": {},
             "addon_directories": 8,
             "output_files": 8,
             "extracted_bytes": 8 * SINGLE_BYTES,
@@ -1129,9 +1125,8 @@ def _definition_parts(workload_id):
             "moved": 4,
             "directories_cleaned": 0,
             "failed": 0,
-            "succeeded_with_summary_v1": 4,
-            "warnings_with_summary_v1": {},
-            "warnings_without_summary_v1": {"gma_checksum_unverified": 4},
+            "succeeded": 4,
+            "warnings": {},
             "addon_directories": 4,
             "output_files": 4 * MULTI_ENTRIES,
             "extracted_bytes": 4 * MULTI_ENTRIES * MULTI_ENTRY_BYTES,
@@ -1165,8 +1160,7 @@ def _definition_parts(workload_id):
             "warned": 0,
             "failed": 0,
             "directories_cleaned": 0,
-            "warnings_with_summary_v1": {},
-            "warnings_without_summary_v1": {},
+            "warnings": {},
             "output_files": total,
             "extracted_bytes": extracted,
             "intermediate_tar_allowed": False,
@@ -1329,28 +1323,39 @@ def compile_plan(workload_ids):
 # Tool capabilities
 
 
-def _summary_v1_from_stdout(stdout):
-    try:
-        summary = json.loads(stdout)
-    except ValueError:
-        return None
-    if not isinstance(summary, dict) or summary.get("v") != 1:
-        return None
-    for field in ("entries", "bad_names", "crc_checked", "crc_mismatch"):
-        value = summary.get(field)
-        if type(value) is not int:
-            return None
-    return summary
-
-
 def collect_tool_capabilities(tool_paths):
-    """Probe fastgmad capabilities using temp files outside the repository."""
+    """Probe fastgmad protocol/report support without modifying the repository."""
     fastgmad = _tool_path(tool_paths, "fastgmad")
-    capabilities = {"fastgmad_summary_v1": False, "strict_supported": False}
+    capabilities = {"fastgmad_report_v2": False, "strict_supported": False}
     if not fastgmad:
         return capabilities
     fast_path = Path(fastgmad)
     if not fast_path.is_file():
+        return capabilities
+    try:
+        result = subprocess.run(
+            [str(fast_path), "--protocol"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            check=False,
+            timeout=60,
+        )
+        try:
+            protocol = json.loads(result.stdout or "")
+        except ValueError:
+            protocol = None
+        capabilities["fastgmad_report_v2"] = (
+            result.returncode == 0
+            and isinstance(protocol, dict)
+            and type(protocol.get("v")) is int
+            and protocol.get("v") == 1
+            and type(protocol.get("report_v")) is int
+            and protocol.get("report_v") == 2
+            and isinstance(protocol.get("version"), str)
+        )
+    except OSError, subprocess.SubprocessError:
         return capabilities
     try:
         help_result = subprocess.run(
@@ -1364,43 +1369,7 @@ def collect_tool_capabilities(tool_paths):
         )
         capabilities["strict_supported"] = "--strict" in (help_result.stderr or "")
     except OSError, subprocess.SubprocessError:
-        return capabilities
-    tmp = Path(tempfile.mkdtemp(prefix="wd-fm-probe-", dir=tempfile.gettempdir()))
-    try:
-        payload = b"probe\n"
-        crc = zlib.crc32(payload) & 0xFFFFFFFF
-        header = gma_header(
-            _BENCH_TITLE, _BENCH_AUTHOR, [("probe.txt", len(payload), crc)]
-        )
-        gma_path = tmp / "probe.gma"
-        gma_path.write_bytes(header + payload)
-        out_dir = tmp / "out"
-        result = subprocess.run(
-            [
-                str(fast_path),
-                "extract",
-                "-max-io-threads",
-                "1",
-                "-file",
-                str(gma_path),
-                "-out",
-                str(out_dir),
-            ],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            errors="replace",
-            check=False,
-            timeout=60,
-        )
-        summary = _summary_v1_from_stdout(result.stdout or "")
-        capabilities["fastgmad_summary_v1"] = (
-            summary is not None and result.returncode == 0
-        )
-    except OSError, subprocess.SubprocessError:
-        capabilities["fastgmad_summary_v1"] = False
-    finally:
-        shutil.rmtree(tmp, ignore_errors=True)
+        pass
     return capabilities
 
 
@@ -1809,45 +1778,16 @@ def populate_workload(workload_id, cache_dir, run_dir, tool_paths):
 # Output validation
 
 
-def _summary_v1(tool_capabilities):
-    if not isinstance(tool_capabilities, dict):
-        return True
-    if "fastgmad_summary_v1" not in tool_capabilities:
-        return True
-    return bool(tool_capabilities["fastgmad_summary_v1"])
-
-
-def _expected_warning_counts(workload_id, summary_v1):
-    if workload_id == "volume":
-        counts = {}
-        if not summary_v1:
-            counts["gma_checksum_unverified"] = VOLUME_TOTAL_GMAS + VOLUME_TOTAL_BINS
-        return counts
-    if workload_id == "fastgmad_single":
-        return {} if summary_v1 else {"gma_checksum_unverified": SINGLE_INSTANCES}
-    if workload_id == "fastgmad_multi":
-        return {} if summary_v1 else {"gma_checksum_unverified": MULTI_INSTANCES}
+def _expected_warning_counts(workload_id):
     return {}
 
 
-def _expected_warning_files(workload_id, summary_v1):
-    files = []
-    if workload_id == "volume" and not summary_v1:
-        for index in range(VOLUME_TOTAL_GMAS):
-            files.append(("gma_checksum_unverified", f"volume_{index:03d}.gma"))
-        for index in range(VOLUME_TOTAL_BINS):
-            files.append(("gma_checksum_unverified", f"legacy_{index:03d}.gma"))
-    elif workload_id == "fastgmad_single" and not summary_v1:
-        for index in range(SINGLE_INSTANCES):
-            files.append(("gma_checksum_unverified", f"single_{index}.gma"))
-    elif workload_id == "fastgmad_multi" and not summary_v1:
-        for index in range(MULTI_INSTANCES):
-            files.append(("gma_checksum_unverified", f"multi_{index}.gma"))
-    return files
+def _expected_warning_files(workload_id):
+    return []
 
 
-def _expected_summary(workload_id, summary_v1):
-    warnings = _expected_warning_counts(workload_id, summary_v1)
+def _expected_summary(workload_id):
+    warnings = _expected_warning_counts(workload_id)
     total_warnings = sum(warnings.values())
     if workload_id == "volume":
         result = {
@@ -1909,13 +1849,6 @@ def _basename(value):
 
 def _warning_kind(message):
     text = str(message or "").lower()
-    if (
-        "legacy .bin addons" in text
-        or "there are some data after the end of the payload data" in text
-    ):
-        return "legacy_bin"
-    if "checksums were not verified" in text:
-        return "gma_checksum_unverified"
     if "did not match" in text and "checksum" in text:
         return "gma_checksum_mismatch"
     return "other"
@@ -2008,7 +1941,7 @@ def _check_warnings(
         )
 
 
-def _check_summary(workload_id, worker, expected_warning_total, summary_v1, problems):
+def _check_summary(workload_id, worker, expected_warning_total, problems):
     if not isinstance(worker, dict):
         problems.add("failed", "worker_result_invalid")
         return
@@ -2029,7 +1962,7 @@ def _check_summary(workload_id, worker, expected_warning_total, summary_v1, prob
                 problems.add("failed", "summary_failures_nonempty", f"failure:{name}")
     if not isinstance(worker.get("warnings"), list):
         problems.add("wrong_warning", "summary_warnings_missing")
-    expected = _expected_summary(workload_id, summary_v1)
+    expected = _expected_summary(workload_id)
     for field, expected_value in expected.items():
         if field not in worker:
             problems.add("wrong_count", f"summary_{field}_missing")
@@ -2389,10 +2322,9 @@ def validate_output(workload_id, run_dir, worker_result, tool_capabilities):
     work = Path(run_dir)
     problems = _Problems()
     worker = worker_result
-    summary_v1 = _summary_v1(tool_capabilities)
-    expected_warning_counts = _expected_warning_counts(workload_id, summary_v1)
+    expected_warning_counts = _expected_warning_counts(workload_id)
     expected_warning_total = sum(expected_warning_counts.values())
-    expected_warning_files = _expected_warning_files(workload_id, summary_v1)
+    expected_warning_files = _expected_warning_files(workload_id)
     observed_counts, observed_pairs, _raw_warnings = _observations_from_warnings(worker)
     files_count = 0
     bytes_count = 0
@@ -2412,7 +2344,7 @@ def validate_output(workload_id, run_dir, worker_result, tool_capabilities):
         worker,
         problems,
     )
-    _check_summary(workload_id, worker, expected_warning_total, summary_v1, problems)
+    _check_summary(workload_id, worker, expected_warning_total, problems)
     return {
         "status": problems.status(expected_warning_total),
         "reasons": sorted(set(problems.codes)),

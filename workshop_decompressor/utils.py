@@ -27,6 +27,9 @@ from subprocess import (
 from time import sleep
 from typing import NamedTuple
 
+from .extraction_report import ReportError, load_7zbridge_report
+from .verify_outputs import audit_archive_output
+
 logger = logging.getLogger("workshop.utils")
 
 
@@ -464,28 +467,6 @@ def log_extraction_plan(logger, label, plan, capacity, budget):
         )
 
 
-def _sevenzip_pass(seven_zip_path, archive_path, output_dir, threads=1):
-    archive_path = Path(archive_path).resolve()
-    output_dir = Path(output_dir).resolve()
-    result = run_tracked(
-        [
-            str(seven_zip_path),
-            "x",
-            str(archive_path),
-            f"-o{output_dir}",
-            "-y",
-            f"-mmt{threads}",
-        ],
-        stdin=DEVNULL,
-        stdout=DEVNULL,
-        stderr=PIPE,
-        text=True,
-        errors="replace",
-        check=False,
-    )
-    return result.returncode, result.stderr.strip()
-
-
 def _single_inner_tar(output_dir):
     entries = list(output_dir.iterdir())
     if (
@@ -495,42 +476,6 @@ def _single_inner_tar(output_dir):
     ):
         return entries[0]
     return None
-
-
-LEGACY_BIN_TRAILING_DATA = "There are some data after the end of the payload data"
-_SEVENZIP_SECTION_HEADERS = frozenset({"ERRORS:", "WARNINGS:"})
-
-
-def _legacy_only(returncode, message):
-    if returncode != 2 or not message:
-        return False
-
-    lines = [
-        line.strip()
-        for line in message.splitlines()
-        if line.strip() and line.strip() not in _SEVENZIP_SECTION_HEADERS
-    ]
-
-    return bool(lines) and all(LEGACY_BIN_TRAILING_DATA in line for line in lines)
-
-
-def _is_fatal(returncode, message):
-    if returncode == 0:
-        return False
-    if not message:
-        return True
-    if returncode == 1:
-        return False
-    return not _legacy_only(returncode, message)
-
-
-def _is_cut_warning(message):
-    lowered = message.lower()
-    return "unexpected end of archive" in lowered or "unexpected end of data" in lowered
-
-
-def _is_archive_failure(returncode, message):
-    return _is_fatal(returncode, message) and not _is_cut_warning(message)
 
 
 def _tar_has_end_marker(tar_path, end_offset):
@@ -728,15 +673,6 @@ def sevenzip_warning_text(kind, message):
             "extracted completely. Check the files before use."
         )
     return message
-
-
-def _last_message_line(message):
-    lines = [line.strip() for line in message.splitlines() if line.strip()]
-
-    if not lines:
-        return "the file is damaged or is not a supported archive"
-
-    return lines[-1].removeprefix("ERROR: ").strip()
 
 
 _ZIP_LOCAL = b"PK\x03\x04"
@@ -1206,153 +1142,189 @@ def _zip_warning_kind(messages):
     return "verified"
 
 
-def _extract_compound_tar(
-    seven_zip_path, archive_path, output_dir, returncode, message, inner_tar
+def _run_bridge_once(bridge_path, archive_path, output_dir, threads=1, *, audit=True):
+    archive_path = Path(archive_path).resolve()
+    output_dir = Path(output_dir).resolve()
+    with tempfile.TemporaryDirectory(prefix="wd-7zbridge-report-") as report_dir:
+        report_path = Path(report_dir) / "report.json"
+        command = [
+            str(bridge_path),
+            "extract",
+            "--archive",
+            str(archive_path),
+            "--out",
+            str(output_dir),
+            "--report",
+            str(report_path),
+        ]
+        try:
+            thread_count = int(threads)
+        except TypeError, ValueError:
+            thread_count = 1
+        if thread_count > 0:
+            command += ["--threads", str(thread_count)]
+        try:
+            result = run_tracked(
+                command,
+                stdin=DEVNULL,
+                stdout=DEVNULL,
+                stderr=PIPE,
+                text=True,
+                errors="replace",
+                check=False,
+            )
+        except OSError as exc:
+            return None, None, None, f"Could not run 7-Zip bridge ({exc})."
+        if result.returncode != 0:
+            detail = (result.stderr or "").strip().splitlines()
+            suffix = f" Details: {detail[-1]}" if detail else ""
+            return (
+                None,
+                None,
+                result.returncode,
+                f"7zbridge exited with code {result.returncode} without a valid report.{suffix}",
+            )
+        try:
+            report = load_7zbridge_report(report_path)
+        except ReportError as exc:
+            return (
+                None,
+                None,
+                result.returncode,
+                f"7zbridge did not write a valid extraction report. {exc}",
+            )
+    verification = audit_archive_output(report, output_dir) if audit else None
+    return report, verification, result.returncode, None
+
+
+def _bridge_failure_text(problems):
+    parts = []
+    for problem in problems[:5]:
+        parts.append(f"{problem.message} [{problem.code}]")
+    if len(problems) > 5:
+        parts.append(f"and {len(problems) - 5} more problems")
+    return "7-Zip bridge could not verify the archive: " + "; ".join(parts)
+
+
+def _bridge_outcome(report, verification, returncode):
+    if verification.failures:
+        return False, None, returncode, _bridge_failure_text(verification.failures)
+    warnings = verification.warnings
+    if not warnings:
+        return True, None, 0, ""
+    warning_codes = {problem.code for problem in warnings}
+    if "unexpected_end" in warning_codes:
+        return True, "truncated", returncode, ""
+    message = "; ".join(problem.message for problem in warnings)
+    return True, "warning", returncode, message
+
+
+def _compound_first_pass_failure(report):
+    if report.open.result != "ok":
+        return report.open.message or "the archive could not be opened"
+    severe = [flag for flag in report.open.error_flags if flag != "unexpected_end"]
+    if severe:
+        return "archive open errors: " + ", ".join(severe)
+    for entry in report.entries:
+        if not entry.write_ok:
+            return entry.reason or f"could not write {entry.path}"
+        if entry.op_result not in ("ok", "unexpected_end"):
+            return entry.reason or f"{entry.path} failed with {entry.op_result}"
+    return None
+
+
+def _compound_first_pass_warned(report):
+    if report.archive_status == "warning":
+        return True
+    if report.open.warning_flags or report.open.error_flags:
+        return True
+    return any(
+        entry.op_result in ("unexpected_end", "data_after_end")
+        for entry in report.entries
+    )
+
+
+def _extract_compound_tar_bridge(
+    bridge_path, archive_path, output_dir, inner_tar, report, returncode, threads
 ):
+    first_failure = _compound_first_pass_failure(report)
+    if first_failure:
+        return (
+            False,
+            None,
+            returncode,
+            f"7zbridge could not extract it. Details: {first_failure}",
+        )
     with tempfile.TemporaryDirectory(prefix="wd-inner-tar-") as temp_dir:
         staged_tar = Path(temp_dir) / inner_tar.name
         move(inner_tar, staged_tar)
-        inner_code, inner_message = _sevenzip_pass(
-            seven_zip_path, staged_tar, output_dir
+        inner_report, inner_verification, inner_code, process_error = _run_bridge_once(
+            bridge_path, staged_tar, output_dir, threads
         )
         _check_cancelled()
-        codes = [returncode, inner_code]
-        messages = " ".join(part for part in (message, inner_message) if part)
-
+        if process_error:
+            return False, None, inner_code, process_error
         if not _tar_is_complete(staged_tar, output_dir):
-            return False, None, codes[-1], _tar_failure_reason("inner")
-        if _is_archive_failure(inner_code, inner_message):
+            return False, None, inner_code, _tar_failure_reason("inner")
+        if inner_verification.failures:
             return (
                 False,
                 None,
                 inner_code,
-                f"7-Zip could not extract the inner tar. Details: {_last_message_line(inner_message)}",
+                _bridge_failure_text(inner_verification.failures),
             )
-        if _is_archive_failure(returncode, message):
-            return (
-                False,
-                None,
-                returncode,
-                f"7-Zip could not extract it. Details: {_last_message_line(message)}",
-            )
-
-        extracted = any(output_dir.iterdir())
-        empty_tar = not _tar_has_members(staged_tar)
-        if extracted or empty_tar:
-            staged_tar.unlink(missing_ok=True)
-        if empty_tar:
-            extracted = True
-        if not extracted:
-            return False, None, codes[-1], "nothing was extracted"
-        if any(codes):
-            if all(code <= 1 for code in codes):
-                kind = "warning"
-            elif _legacy_only(returncode, message):
-                kind = "legacy"
-            else:
-                kind = "checksum" if "crc" in messages.lower() else "truncated"
-            return True, kind, next(code for code in codes if code), messages
-        return True, None, 0, messages
+        inner_ok, inner_kind, _inner_code, inner_message = _bridge_outcome(
+            inner_report, inner_verification, inner_code
+        )
+        if not inner_ok:
+            return False, None, inner_code, inner_message
+        if inner_kind is None and not _compound_first_pass_warned(report):
+            return True, None, 0, ""
+        if inner_kind is not None:
+            return True, inner_kind, inner_code, inner_message
+        return True, "truncated", returncode, ""
 
 
 def run_sevenzip_extraction(seven_zip_path, archive_path, output_dir, threads=1):
     _check_cancelled()
     output_dir = Path(output_dir)
     archive_path = Path(archive_path)
-    compound_tar = archive_path.name.lower().endswith(
-        (".tar.gz", ".tar.xz", ".tar.bz2")
-    )
+    name = archive_path.name.lower()
+    compound_tar = name.endswith((".tar.gz", ".tar.xz", ".tar.bz2"))
 
-    returncode, message = _sevenzip_pass(
-        seven_zip_path, archive_path, output_dir, threads
+    report, verification, returncode, process_error = _run_bridge_once(
+        seven_zip_path, archive_path, output_dir, threads, audit=not compound_tar
     )
     _check_cancelled()
-    inner_tar = _single_inner_tar(output_dir) if compound_tar else None
-    if inner_tar is not None:
-        return _extract_compound_tar(
-            seven_zip_path, archive_path, output_dir, returncode, message, inner_tar
-        )
+    if process_error:
+        return False, None, returncode, process_error
 
-    codes = [returncode]
-    messages = message
+    if compound_tar:
+        inner_tar = _single_inner_tar(output_dir)
+        if inner_tar is not None:
+            return _extract_compound_tar_bridge(
+                seven_zip_path,
+                archive_path,
+                output_dir,
+                inner_tar,
+                report,
+                returncode,
+                threads,
+            )
+        verification = audit_archive_output(report, output_dir)
+        return _bridge_outcome(report, verification, returncode)
 
-    if archive_path.name.lower().endswith(".tar"):
+    if name.endswith(".tar"):
         if not _tar_is_complete(archive_path, output_dir):
             return False, None, returncode, _tar_failure_reason("tar")
-        if _is_archive_failure(returncode, message):
-            return (
-                False,
-                None,
-                returncode,
-                f"7-Zip could not extract it. Details: {_last_message_line(message)}",
-            )
-
-        extracted = any(output_dir.iterdir()) or not _tar_has_members(archive_path)
-    elif archive_path.name.lower().endswith(".zip"):
+    elif name.endswith(".zip"):
         zip_result = _zip_verdict(archive_path, output_dir)
-
-        if zip_result is None:
-            if _is_fatal(returncode, message):
-                return (
-                    False,
-                    None,
-                    returncode,
-                    f"7-Zip could not extract it. Details: {_last_message_line(message)}",
-                )
-
-            extracted = any(output_dir.iterdir())
-        else:
+        if zip_result is not None:
             state, reason = zip_result
-
             if state == "damaged":
-                if (
-                    _is_archive_failure(returncode, message)
-                    and "symbolic link" in message.lower()
-                ):
-                    return (
-                        False,
-                        None,
-                        returncode,
-                        f"7-Zip could not extract it. Details: {_last_message_line(message)}",
-                    )
                 return False, None, returncode, reason
-            if _is_archive_failure(returncode, message):
-                return (
-                    False,
-                    None,
-                    returncode,
-                    f"7-Zip could not extract it. Details: {_last_message_line(message)}",
-                )
 
-            if not any(codes):
-                return True, None, 0, messages
-
-            kind = _zip_warning_kind(messages)
-            return True, kind, next(code for code in codes if code), messages
-    else:
-        if _is_fatal(returncode, message):
-            return (
-                False,
-                None,
-                returncode,
-                f"7-Zip could not extract it. Details: {_last_message_line(message)}",
-            )
-
-        extracted = any(output_dir.iterdir()) or returncode == 0
-
-    if not extracted:
-        return False, None, codes[-1], "nothing was extracted"
-
-    if any(codes):
-        if all(code <= 1 for code in codes):
-            kind = "warning"
-        elif _legacy_only(returncode, message):
-            kind = "legacy"
-        else:
-            kind = "checksum" if "crc" in messages.lower() else "truncated"
-        return True, kind, next(code for code in codes if code), messages
-
-    return True, None, 0, messages
+    return _bridge_outcome(report, verification, returncode)
 
 
 def format_time(seconds):

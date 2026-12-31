@@ -52,6 +52,7 @@ def bundled_tools():
     base = TEST_DIR.parent / "resources" / "bin" / system
     return {
         "seven_zip": str(base / f"7zz{suffix}"),
+        "sevenzip_bridge": str(base / f"7zbridge{suffix}"),
         "fastgmad": str(base / f"fastgmad{suffix}"),
     }
 
@@ -277,9 +278,9 @@ class PlanAndCapabilitiesTests(unittest.TestCase):
         }
         capabilities = bench_fixtures.collect_tool_capabilities(tools)
         json.dumps(capabilities)
-        self.assertIn("fastgmad_summary_v1", capabilities)
+        self.assertIn("fastgmad_report_v2", capabilities)
         self.assertIn("strict_supported", capabilities)
-        self.assertIsInstance(capabilities["fastgmad_summary_v1"], bool)
+        self.assertIsInstance(capabilities["fastgmad_report_v2"], bool)
         self.assertIsInstance(capabilities["strict_supported"], bool)
         after = {
             str(path): (path.stat().st_size, path.stat().st_mtime_ns)
@@ -287,12 +288,12 @@ class PlanAndCapabilitiesTests(unittest.TestCase):
         }
         self.assertEqual(before, after)
 
-    def test_tool_capabilities_report_summary_support_on_supported_platforms(self):
+    def test_tool_capabilities_report_v2_support_on_supported_platforms(self):
         tools = bundled_tools()
         if not Path(tools["fastgmad"]).exists():
             self.skipTest("bundled fastgmad not available for this platform")
         capabilities = bench_fixtures.collect_tool_capabilities(tools)
-        self.assertIs(capabilities["fastgmad_summary_v1"], True)
+        self.assertIs(capabilities["fastgmad_report_v2"], True)
         self.assertIs(capabilities["strict_supported"], True)
 
     def test_tool_capabilities_missing_tool_reports_false(self):
@@ -303,7 +304,7 @@ class PlanAndCapabilitiesTests(unittest.TestCase):
             }
         )
         self.assertEqual(
-            capabilities, {"fastgmad_summary_v1": False, "strict_supported": False}
+            capabilities, {"fastgmad_report_v2": False, "strict_supported": False}
         )
 
 

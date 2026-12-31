@@ -76,10 +76,10 @@ You do not need to check this yourself. Before extraction, the program tests bot
 
 - The first launch of a newly downloaded or built version can show a blank window for several seconds, up to 15 seconds with strict antivirus. The single executable unpacks itself while the antivirus inspects it. Later starts take about a second.
 
-- Legacy addons (`.bin`) can make 7-Zip print "data after the end of the payload data". That is normal. The files still extract, and the tool treats the message as a normal successful extraction without showing a warning.
+- Legacy addons (`.bin`) are LZMA-compressed `.gma` files. The tool decompresses them directly, verifies that the stream ends cleanly and contains a GMA, then extracts and verifies the inner add-on. Extra bytes after the compressed payload are normal and do not produce a warning.
 
 > [!NOTE]
-> This 7-Zip message is expected for legacy `.bin` addons and does not affect the result.
+> Legacy `.bin` trailing data is expected and does not affect the result.
 
 - Results fall into three groups: success means every file came out complete and every existing checksum matched. A warning means the files came out complete, but the archive was cut off at the end or a checksum did not match. A failure means data is missing or broken: the source and its partial output move to `Failed-Extracts`, and `extraction-errors.log` records the file, reason, and time.
 - Strict mode is off by default. Toggle it with `[5]` to treat every warning as a failure for that session.
