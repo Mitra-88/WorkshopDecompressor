@@ -1,4 +1,5 @@
 import logging
+import platform
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import nullcontext
 from pathlib import Path
@@ -20,6 +21,7 @@ from .utils import (
     log_extraction_plan,
     plan_extraction,
     plural,
+    prepare_writable_folder,
     record_failure,
     remove_empty_directories,
     reset_cancel,
@@ -105,6 +107,8 @@ def extract_archive(archive_path, leftover_dir, seven_zip_path, threads=1):
     try:
         extension = _get_archive_extension(archive_path.name)
         stem = archive_path.name[: -len(extension)] or "archive"
+        if platform.system() == "Windows":
+            stem = stem.rstrip(". ") or "archive"
         output_dir = unique_name(archive_path.parent / stem)
         while is_excluded_directory(output_dir.name):
             output_dir = unique_name(output_dir)
@@ -216,6 +220,8 @@ def _process_parallel_archives(
                                 f"{outcome.get('error') or 'Unknown cause.'} "
                                 f"Cleanup problems: {'; '.join(info['errors'])}"
                             )
+                            if outcome.get("partial"):
+                                outputs.append(outcome["partial"])
                         failures.append(outcome)
                         _log_archive_failure(outcome)
                     else:
@@ -268,14 +274,9 @@ def run_archive_extraction(progress_factory=None, seven_zip_path=None):
     logger.info("Found %s", plural(len(archives), "archive"))
     preserved_dirs = existing_empty_directories(".")
 
+    prepare_writable_folder(Path("."))
     leftover_dir = Path("Leftover")
-    try:
-        leftover_dir.mkdir(exist_ok=True)
-    except OSError as exc:
-        raise RuntimeError(
-            f"Cannot write to the current folder ({exc}). "
-            "Move this program to a folder you can write to and run it again."
-        ) from exc
+    prepare_writable_folder(leftover_dir)
 
     start_time = time()
     reset_cancel()

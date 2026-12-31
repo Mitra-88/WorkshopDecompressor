@@ -661,6 +661,70 @@ class ToolRecoveryTests(unittest.TestCase):
         self.assertEqual(results, [True, True])
         self.assertEqual(dest.read_bytes(), FAKE_EXE)
 
+    def test_extract_tool_temp_creation_error_is_extraction_error(self):
+        archive = self._make_zip({FASTMAD_NAME: FAKE_EXE})
+        with mock.patch.object(
+            get_executable.tempfile, "mkstemp", side_effect=OSError("disk full")
+        ):
+            result = get_executable._extract_tool(
+                archive, FASTMAD_NAME, self.tmp / "out"
+            )
+        self.assertIsNone(result)
+
+    def test_download_http_error_removes_temp_file(self):
+        temp_path = self.tmp / "download.part"
+        error = urllib.error.HTTPError(
+            "https://example.invalid", 403, "Forbidden", hdrs=None, fp=None
+        )
+        with mock.patch.object(get_executable, "_open_url", side_effect=error):
+            ok = get_executable._download_verified(
+                "https://example.invalid/bundle.zip",
+                "sha256",
+                "0" * 64,
+                10,
+                temp_path,
+            )
+        self.assertFalse(ok)
+        self.assertFalse(temp_path.exists())
+
+    def test_recover_warns_when_failed_tool_cannot_be_removed(self):
+        archive = self._make_zip({FASTMAD_NAME: FAKE_EXE})
+        original_fetch = get_executable._fetch_release_asset
+        original_download = get_executable._download_verified
+        original_smoke = get_executable._startup_failure
+        get_executable._fetch_release_asset = lambda repo, keyword: (
+            "https://example/bundle.zip",
+            "sha256",
+            "0" * 64,
+            100,
+        )
+        get_executable._download_verified = (
+            lambda url, algo, expected_hash, expected_size, temp_path, progress_factory=None: (
+                shutil.copyfile(archive, temp_path) or True
+            )
+        )
+        get_executable._startup_failure = lambda exe, tool=None: "boom"
+        try:
+            with (
+                mock.patch.object(
+                    Path, "unlink", side_effect=PermissionError("locked")
+                ),
+                self.assertLogs("workshop.executables", level="WARNING") as logs,
+            ):
+                recovered = get_executable._recover_missing_tools(
+                    ["fastgmad"], self.tmp
+                )
+        finally:
+            get_executable._fetch_release_asset = original_fetch
+            get_executable._download_verified = original_download
+            get_executable._startup_failure = original_smoke
+
+        self.assertEqual(recovered, {})
+        self.assertTrue((self.tmp / FASTMAD_NAME).exists())
+        output = "\n".join(logs.output)
+        self.assertIn("could not be removed", output)
+        self.assertNotIn("and was removed", output)
+
 
 class ToolResolutionTests(unittest.TestCase):
     def setUp(self):
@@ -791,6 +855,65 @@ class ToolResolutionTests(unittest.TestCase):
                     get_executable, "_startup_failure", side_effect=startup_failure
                 ),
                 mock.patch.object(get_executable, "prepare_executables"),
+                mock.patch.object(get_executable.ui, "render_rule"),
+                mock.patch.object(get_executable.ui, "render_tool_status"),
+                mock.patch.object(get_executable.ui, "render_spacer"),
+                mock.patch.object(get_executable.ui, "render_message"),
+                mock.patch.object(
+                    get_executable.ui, "render_cpu_requirement_panel"
+                ) as panel,
+                mock.patch.object(
+                    get_executable.ui, "render_tool_failure_panel", create=True
+                ),
+                mock.patch.object(get_executable.ui, "prompt_absolute_paths") as prompt,
+            ):
+                found = get_executable.ensure_executable_paths()
+        finally:
+            get_executable._get_base_dir = original_base
+
+        self.assertEqual(
+            found,
+            {name: str(bundled / filename) for name, filename in names.items()},
+        )
+        panel.assert_not_called()
+        prompt.assert_not_called()
+
+    def test_stale_side_copy_prepares_bundled_copy_before_smoke_test(self):
+        system = platform.system()
+        names = get_executable._executables_for(system)
+        base_dir = self.tmp / "app"
+        persistent = base_dir / "resources" / "bin" / system
+        persistent.mkdir(parents=True)
+        meipass = self.tmp / "meipass"
+        bundled = meipass / "resources" / "bin" / system
+        bundled.mkdir(parents=True)
+        for filename in names.values():
+            (persistent / filename).write_bytes(b"stale")
+            (bundled / filename).write_bytes(b"good")
+
+        prepared = set()
+
+        def prepare(paths):
+            prepared.update(str(path) for path in paths.values())
+
+        def startup_failure(path, tool=None):
+            if Path(path).is_relative_to(persistent):
+                return "it stopped right away with exit code -4"
+            if str(Path(path)) in prepared:
+                return None
+            return "it could not be started"
+
+        original_base = get_executable._get_base_dir
+        get_executable._get_base_dir = lambda: base_dir
+        try:
+            with (
+                mock.patch.object(sys, "_MEIPASS", str(meipass), create=True),
+                mock.patch.object(
+                    get_executable, "_startup_failure", side_effect=startup_failure
+                ),
+                mock.patch.object(
+                    get_executable, "prepare_executables", side_effect=prepare
+                ),
                 mock.patch.object(get_executable.ui, "render_rule"),
                 mock.patch.object(get_executable.ui, "render_tool_status"),
                 mock.patch.object(get_executable.ui, "render_spacer"),

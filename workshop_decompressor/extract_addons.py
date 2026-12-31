@@ -33,6 +33,7 @@ from .utils import (
     strict_enabled,
     unique_name,
 )
+from .utils import prepare_writable_folder as _prepare_writable_folder
 from .utils import run_tracked as run
 
 logger = logging.getLogger("workshop.addons")
@@ -41,8 +42,8 @@ MAX_WORKERS = 16
 
 ADDON_WARNING_LINES = (
     "Please close ALL programs using:",
-    "• .gma addon files",
-    "• .bin files",
+    "- .gma addon files",
+    "- .bin files",
     "If these files are in use, errors may occur.",
     "These errors are NOT handled by this program.",
 )
@@ -135,7 +136,7 @@ def add_extension_to_files_without_format(start_dir=".", failures=None, skip_pat
                 continue
 
             target = src.with_name(src.name + ".gma")
-            if target.exists():
+            if os.path.lexists(target):
                 error = f"Could not rename {filename}: {target.name} already exists."
                 logger.error(error)
                 if failures is not None:
@@ -203,23 +204,22 @@ def _strict_supported(fastgmad_path):
         if fastgmad_path in _strict_probe_cache:
             return _strict_probe_cache[fastgmad_path]
 
-    try:
-        result = run(
-            [fastgmad_path],
-            capture_output=True,
-            text=True,
-            errors="replace",
-            check=False,
-            stdin=DEVNULL,
-            timeout=_STRICT_PROBE_TIMEOUT,
-        )
-    except TimeoutExpired, OSError:
-        return False
+        try:
+            result = run(
+                [fastgmad_path],
+                capture_output=True,
+                text=True,
+                errors="replace",
+                check=False,
+                stdin=DEVNULL,
+                timeout=_STRICT_PROBE_TIMEOUT,
+            )
+        except TimeoutExpired, OSError:
+            return False
 
-    supported = "--strict" in result.stderr
-    with _strict_probe_lock:
+        supported = "--strict" in result.stderr
         _strict_probe_cache[fastgmad_path] = supported
-    return supported
+        return supported
 
 
 def _fastgmad_reason(stderr, returncode):
@@ -246,7 +246,15 @@ def extract_bin_file(bin_file, seven_zip_path):
 
     try:
         extract_dir = unique_name(bin_file.parent / "Extracted-Bin")
-        extract_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            extract_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            return _outcome(
+                bin_file,
+                False,
+                error=f"Could not create output folder ({exc}). Check that the folder is writable.",
+                partial=extract_dir,
+            )
 
         ok, kind, returncode, message = run_sevenzip_extraction(
             seven_zip_path, bin_file, extract_dir
@@ -291,21 +299,6 @@ def extract_bin_file(bin_file, seven_zip_path):
             error=f"Unexpected problem extracting this file: {exc}",
             partial=extract_dir,
         )
-
-
-def _prepare_writable_folder(folder):
-    try:
-        folder.mkdir(exist_ok=True)
-        probe = folder / f".write-test-{os.getpid()}-{threading.get_ident()}"
-        try:
-            probe.touch()
-        finally:
-            probe.unlink(missing_ok=True)
-    except OSError as exc:
-        raise RuntimeError(
-            f"Cannot write to the current folder ({exc}). "
-            "Move this program to a folder you can write to and run it again."
-        ) from exc
 
 
 def extract_gma_file(gma_file, fastgmad_path):
@@ -407,7 +400,7 @@ def move_files_to_leftover(files, leftover_dir, failures=None):
     for file in files:
         file = Path(file)
 
-        if not file.exists():
+        if not os.path.lexists(file):
             continue
 
         dest = leftover / file.name

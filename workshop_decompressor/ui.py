@@ -285,16 +285,16 @@ def render_help():
     help_text.append("closes the program.\n\n")
 
     help_text.append("Tips\n", style="info")
-    help_text.append("• Close any programs using these files before extracting.\n")
+    help_text.append("- Close any programs using these files before extracting.\n")
     help_text.append(
-        "• If 7-Zip or fastgmad are missing, the tool will prompt for their paths.\n"
+        "- If 7-Zip or fastgmad are missing, the tool will prompt for their paths.\n"
     )
-    help_text.append("• Drag and drop a file into this window to enter its path.\n")
+    help_text.append("- Drag and drop a file into this window to enter its path.\n")
     help_text.append(
-        "• A warning means the files were extracted but something needs a look; the summary says what happened.\n"
+        "- A warning means the files were extracted but something needs a look; the summary says what happened.\n"
     )
     help_text.append(
-        "• Empty directories are cleaned up automatically after extraction."
+        "- Empty directories are cleaned up automatically after extraction."
     )
 
     console.print(
@@ -352,9 +352,9 @@ def render_tool_status(rows):
 
     for row in rows:
         status = (
-            Text("✓ Found", style="ok")
+            Text("OK Found", style="ok")
             if row.get("found")
-            else Text("✗ Missing", style="missing")
+            else Text("X Missing", style="missing")
         )
 
         table.add_row(

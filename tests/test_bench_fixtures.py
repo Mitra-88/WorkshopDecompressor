@@ -291,8 +291,6 @@ class PlanAndCapabilitiesTests(unittest.TestCase):
         tools = bundled_tools()
         if not Path(tools["fastgmad"]).exists():
             self.skipTest("bundled fastgmad not available for this platform")
-        if platform.system() == "Darwin":
-            self.skipTest("Darwin fastgmad is an older build without summary v1")
         capabilities = bench_fixtures.collect_tool_capabilities(tools)
         self.assertIs(capabilities["fastgmad_summary_v1"], True)
         self.assertIs(capabilities["strict_supported"], True)

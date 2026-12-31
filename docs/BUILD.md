@@ -24,7 +24,7 @@ uv run python scripts/freeze_tool_versions.py
 ```
 
 > [!NOTE]
-> The `git rev-parse` line is optional. Without it, the build still works and the version string shows `(release)` or `(dev)` instead of the commit hash. `freeze_tool_versions.py` is also optional, but without it Build Info shows `N/A` for package versions and `unknown` for the build date.
+> The `git rev-parse` line is optional only if you also omit `--add-data "build_commit.txt..."` from the PyInstaller command; without that file the version string shows `(release)` or `(dev)` instead of the commit hash. `freeze_tool_versions.py` is likewise optional only if you omit `--add-data "build_tools.txt..."` and `--add-data "build_date.txt..."`; then Build Info shows `N/A` for package versions and `unknown` for the build date. PyInstaller fails if an `--add-data` source file does not exist.
 
 ```sh
 uv run pyinstaller --noconfirm --onefile --console --icon "assets/icon/WorkshopDecompressor.ico" --name "WorkshopDecompressor" --clean --optimize 2 --version-file "version.txt" --add-data "build_commit.txt;." --add-data "build_tools.txt;." --add-data "build_date.txt;." --add-data "resources/bin/Windows;resources/bin/Windows" --paths . "main.py"

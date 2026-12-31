@@ -1,6 +1,9 @@
 import io
 import os
+import subprocess
+import sys
 import unittest
+from pathlib import Path
 from unittest import mock
 
 from rich.console import Console
@@ -40,6 +43,36 @@ class NoColorTests(unittest.TestCase):
 
     def test_app_console_respects_no_color(self):
         self.assertIs(ui.console.no_color, os.environ.get("NO_COLOR", "") != "")
+
+    def test_ui_glyphs_are_ascii_safe_on_cp1252(self):
+        project_root = Path(__file__).resolve().parents[1]
+        env = os.environ.copy()
+        env.update(
+            {
+                "PYTHONUTF8": "0",
+                "PYTHONIOENCODING": "cp1252",
+                "PYTHONPATH": str(project_root),
+            }
+        )
+        code = (
+            "from workshop_decompressor import ui; "
+            "ui.render_tool_status(["
+            "{'name':'7z','path':'x','found':True},"
+            "{'name':'fastgmad','path':'y','found':False}]); "
+            "ui.render_help()"
+        )
+        result = subprocess.run(
+            [sys.executable, "-c", code],
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="cp1252",
+            errors="replace",
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("OK Found", result.stdout)
+        self.assertIn("X Missing", result.stdout)
 
 
 if __name__ == "__main__":

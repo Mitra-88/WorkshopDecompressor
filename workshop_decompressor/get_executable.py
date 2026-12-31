@@ -189,6 +189,8 @@ def _download_verified(
         received = 0
 
         local_error = None
+        http_error = None
+        network_error = False
         try:
             with open(temp_path, "wb") as out_file:
                 try:
@@ -206,29 +208,33 @@ def _download_verified(
                                 break
                             advance(len(chunk))
                 except urllib.error.HTTPError as exc:
-                    _unlink_quiet(temp_path)
-                    if exc.code >= 500 and attempt < _DOWNLOAD_RETRIES - 1:
-                        time.sleep(_RETRY_DELAY)
-                        continue
-                    logger.warning(
-                        "Could not download the tool bundle (HTTP %s).", exc.code
-                    )
-                    return False
+                    http_error = exc
                 except (
                     urllib.error.URLError,
                     http.client.HTTPException,
                     TimeoutError,
                     OSError,
                 ):
-                    _unlink_quiet(temp_path)
-                    if attempt < _DOWNLOAD_RETRIES - 1:
-                        time.sleep(_RETRY_DELAY)
-                        continue
-                    logger.warning("Could not download the tool bundle from GitHub.")
-                    return False
+                    network_error = True
         except OSError as exc:
             local_error = exc
 
+        if http_error is not None:
+            _unlink_quiet(temp_path)
+            if http_error.code >= 500 and attempt < _DOWNLOAD_RETRIES - 1:
+                time.sleep(_RETRY_DELAY)
+                continue
+            logger.warning(
+                "Could not download the tool bundle (HTTP %s).", http_error.code
+            )
+            return False
+        if network_error:
+            _unlink_quiet(temp_path)
+            if attempt < _DOWNLOAD_RETRIES - 1:
+                time.sleep(_RETRY_DELAY)
+                continue
+            logger.warning("Could not download the tool bundle from GitHub.")
+            return False
         if local_error is not None:
             _unlink_quiet(temp_path)
             logger.warning(
@@ -260,9 +266,13 @@ def _extract_tool(archive_path, member_name, dest_path):
         fd, temp_name = tempfile.mkstemp(
             prefix=f".{dest_path.name}.", suffix=".part", dir=dest_path.parent
         )
+    except OSError:
+        return None
+    try:
         os.close(fd)
     except OSError:
-        return False
+        _unlink_quiet(temp_name)
+        return None
 
     temp_path = Path(temp_name)
     try:
@@ -474,20 +484,40 @@ def _recover_missing_tools(missing, bin_dir, progress_factory=None):
                     failure,
                 )
                 continue
+            removal_error = None
+            try:
+                tool_path.unlink(missing_ok=True)
+            except OSError as exc:
+                removal_error = exc
             if _is_cpu_failure_reason(failure):
-                logger.warning(
-                    "%s was downloaded but would not run on this CPU and was removed. "
-                    "It may need a newer processor (AVX2). Use the manual path option instead.",
-                    filename,
-                )
-            else:
+                if removal_error is None:
+                    logger.warning(
+                        "%s was downloaded but would not run on this CPU and was removed. "
+                        "It may need a newer processor (AVX2). Use the manual path option instead.",
+                        filename,
+                    )
+                else:
+                    logger.warning(
+                        "%s was downloaded but would not run on this CPU and could not be removed (%s). "
+                        "It may need a newer processor (AVX2). Use the manual path option instead.",
+                        filename,
+                        removal_error,
+                    )
+            elif removal_error is None:
                 logger.warning(
                     "%s was downloaded but failed its startup check (%s) and was removed. "
                     "Use the manual path option instead.",
                     filename,
                     failure,
                 )
-            _unlink_quiet(tool_path)
+            else:
+                logger.warning(
+                    "%s was downloaded but failed its startup check (%s) and could not be removed (%s). "
+                    "Use the manual path option instead.",
+                    filename,
+                    failure,
+                    removal_error,
+                )
             continue
 
         recovered[name] = str(tool_path)
@@ -621,6 +651,7 @@ def ensure_executable_paths(names=None):
         bundled_dir = _bundled_bin_dir(system)
         filenames = _executables_for(system)
         fallbacks = {}
+        candidates = {}
         if bundled_dir is not None:
             for name, reason in list(unusable.items()):
                 filename = filenames.get(name)
@@ -635,10 +666,12 @@ def ensure_executable_paths(names=None):
                     and Path(current_path).resolve() == bundled_path.resolve()
                 ):
                     continue
-                if _startup_failure(bundled_path, name) is None:
-                    fallbacks[name] = str(bundled_path)
+                candidates[name] = str(bundled_path)
+        prepare_executables(candidates)
+        for name, bundled_path in candidates.items():
+            if _startup_failure(bundled_path, name) is None:
+                fallbacks[name] = bundled_path
         if fallbacks:
-            prepare_executables(fallbacks)
             found.update(fallbacks)
             for name in fallbacks:
                 unusable.pop(name, None)

@@ -1,9 +1,11 @@
 import logging
 import os
 import platform
+import stat
 import struct
 import sys
 import tarfile
+import tempfile
 import threading
 import unicodedata
 import zlib
@@ -22,6 +24,7 @@ from subprocess import (
     SubprocessError,
     TimeoutExpired,
 )
+from time import sleep
 from typing import NamedTuple
 
 logger = logging.getLogger("workshop.utils")
@@ -73,7 +76,9 @@ def _path_is_within(path, root_keys):
 
 
 def _directory_name_key(name):
-    if platform.system() in ("Windows", "Darwin"):
+    if platform.system() == "Windows":
+        return name.rstrip(". ").casefold()
+    if platform.system() == "Darwin":
         return name.casefold()
     return name
 
@@ -552,6 +557,33 @@ def _tar_link_is_safe(output_root, base, target):
         return False
 
 
+_WINDOWS_INVALID_NAME_CHARS = frozenset('<>:"\\|?*')
+_WINDOWS_RESERVED_STEMS = frozenset({"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"})
+
+
+def _windows_7zip_sanitizes_name(name):
+    if platform.system() != "Windows":
+        return False
+    for component in name.replace("\\", "/").split("/"):
+        if any(ord(ch) < 32 or ch in _WINDOWS_INVALID_NAME_CHARS for ch in component):
+            return True
+        if component.endswith((".", " ")):
+            return True
+        base = component.split(".", 1)[0].rstrip(" ").upper()
+        if base in _WINDOWS_RESERVED_STEMS:
+            return True
+        if base[:3] in {"COM", "LPT"} and base[3:] in set("123456789¹²³"):
+            return True
+    return False
+
+
+def _path_is_symlink(path):
+    try:
+        return path.is_symlink() or path.is_junction()
+    except OSError:
+        return False
+
+
 def _tar_member_path(output_root, name):
     candidate = Path(name)
     if candidate.is_absolute() or candidate.drive or name.startswith(("/", "\\")):
@@ -611,25 +643,17 @@ def _tar_is_complete(tar_path, output_dir):
     for member, extracted in zip(members, resolved):
         _check_cancelled()
         key = _path_key(extracted)
-        if last_occurrence[key] is not member:
-            continue
-        if member.isfile():
-            try:
-                if (
-                    not extracted.is_file()
-                    or extracted.is_symlink()
-                    or extracted.stat().st_size != member.size
-                ):
-                    return False
-            except OSError:
-                return False
-        elif member.issym():
+        is_last = last_occurrence[key] is member
+        sanitized = _windows_7zip_sanitizes_name(member.name)
+        if member.issym():
             try:
                 base = extracted.parent.resolve()
             except OSError:
                 return False
             if not _tar_link_is_safe(output_root, base, member.linkname):
                 return False
+            if sanitized or not is_last:
+                continue
             try:
                 if not extracted.is_symlink():
                     return False
@@ -643,8 +667,28 @@ def _tar_is_complete(tar_path, output_dir):
                 return False
             if not _tar_link_is_safe(output_root, output_root, member.linkname):
                 return False
+            if sanitized or not is_last:
+                continue
             try:
                 if not target.exists() or not extracted.exists():
+                    return False
+            except OSError:
+                return False
+        elif not is_last or sanitized:
+            continue
+        elif member.isfile():
+            try:
+                if (
+                    not extracted.is_file()
+                    or extracted.is_symlink()
+                    or extracted.stat().st_size != member.size
+                ):
+                    return False
+            except OSError:
+                return False
+        elif member.isdir():
+            try:
+                if not extracted.is_dir() or extracted.is_symlink():
                     return False
             except OSError:
                 return False
@@ -699,6 +743,8 @@ _ZIP_LOCAL = b"PK\x03\x04"
 _ZIP_CENTRAL = b"PK\x01\x02"
 _ZIP_END = b"PK\x05\x06"
 _ZIP_DESCRIPTOR = b"PK\x07\x08"
+_ZIP64_END = b"PK\x06\x06"
+_ZIP64_LOCATOR = b"PK\x06\x07"
 _ZIP_CHUNK = 64 * 1024
 
 
@@ -826,17 +872,26 @@ def _zip_streamed_stored(archive, total, start):
         if not chunk:
             break
         buffer = pending + chunk
+        prefix_hash = data_hash
+        prefix_pos = 0
         search_from = 0
         while True:
             index = buffer.find(_ZIP_DESCRIPTOR, search_from)
             if index < 0:
                 break
             saw_signature = True
+            if index > prefix_pos:
+                prefix_hash = zlib.crc32(buffer[prefix_pos:index], prefix_hash)
+                prefix_pos = index
+            candidate_hash = prefix_hash
             candidate = base + index
             data_len = candidate - start
-            candidate_hash = zlib.crc32(buffer[:index], data_hash)
-            archive.seek(candidate + 4)
-            descriptor = archive.read(20)
+            descriptor_offset = index + 4
+            if descriptor_offset + 20 <= len(buffer):
+                descriptor = buffer[descriptor_offset : descriptor_offset + 20]
+            else:
+                archive.seek(candidate + 4)
+                descriptor = archive.read(20)
             for zip64, size in ((False, 12), (True, 20)):
                 if len(descriptor) < size:
                     continue
@@ -854,7 +909,9 @@ def _zip_streamed_stored(archive, total, start):
         else:
             pending = buffer
 
-    return ("bad" if saw_signature else "cut"), 0, 0
+    if saw_signature:
+        return "bad", 0, 0
+    return "fallback", 0, 0
 
 
 def _zip_verdict(zip_path, output_dir):
@@ -890,8 +947,12 @@ def _zip_central_result(archive, total, offset, local_count):
     entries = 0
 
     while offset < total:
+        _check_cancelled()
         archive.seek(offset)
         signature = archive.read(4)
+
+        if signature in (_ZIP64_END, _ZIP64_LOCATOR):
+            return None
 
         if signature == _ZIP_END:
             if total - offset < 22:
@@ -976,10 +1037,26 @@ def _zip_scan(archive, total, output_root):
 
     def _finish():
         for name, usize, extracted in outputs.values():
+            _check_cancelled()
             try:
-                complete = extracted.is_file() and extracted.stat().st_size == usize
+                metadata = extracted.lstat()
             except OSError:
                 complete = False
+            else:
+                if stat.S_ISLNK(metadata.st_mode):
+                    complete = metadata.st_size == usize
+                    if complete:
+                        try:
+                            target = os.readlink(extracted)
+                            complete = _tar_link_is_safe(
+                                output_root, extracted.parent.resolve(), target
+                            )
+                        except OSError:
+                            complete = False
+                else:
+                    complete = (
+                        stat.S_ISREG(metadata.st_mode) and metadata.st_size == usize
+                    )
             if not complete:
                 return (
                     "damaged",
@@ -1072,7 +1149,7 @@ def _zip_scan(archive, total, output_root):
             else:
                 state, next_offset, usize = _zip_streamed_deflate(archive, data_start)
 
-            if state is None:
+            if state is None or state == "fallback":
                 return None
             if state == "cut":
                 return "damaged", f'The archive is damaged: "{name}" is cut off.'
@@ -1099,9 +1176,10 @@ def _zip_scan(archive, total, output_root):
 
             next_offset = data_start + csize
 
-        if not name.endswith("/"):
+        if not name.endswith("/") and not _windows_7zip_sanitizes_name(name):
             try:
-                extracted = (Path(output_root) / name).resolve()
+                candidate = Path(output_root) / name
+                extracted = candidate.parent.resolve() / candidate.name
                 inside = extracted.is_relative_to(output_root)
             except OSError:
                 return None
@@ -1128,32 +1206,20 @@ def _zip_warning_kind(messages):
     return "verified"
 
 
-def run_sevenzip_extraction(seven_zip_path, archive_path, output_dir, threads=1):
-    _check_cancelled()
-    output_dir = Path(output_dir)
-    archive_path = Path(archive_path)
-    compound_tar = archive_path.name.lower().endswith(
-        (".tar.gz", ".tar.xz", ".tar.bz2")
-    )
-
-    returncode, message = _sevenzip_pass(
-        seven_zip_path, archive_path, output_dir, threads
-    )
-    _check_cancelled()
-    inner_tar = _single_inner_tar(output_dir) if compound_tar else None
-    inner_code = inner_message = None
-
-    if inner_tar is not None:
+def _extract_compound_tar(
+    seven_zip_path, archive_path, output_dir, returncode, message, inner_tar
+):
+    with tempfile.TemporaryDirectory(prefix="wd-inner-tar-") as temp_dir:
+        staged_tar = Path(temp_dir) / inner_tar.name
+        move(inner_tar, staged_tar)
         inner_code, inner_message = _sevenzip_pass(
-            seven_zip_path, inner_tar, output_dir
+            seven_zip_path, staged_tar, output_dir
         )
         _check_cancelled()
+        codes = [returncode, inner_code]
+        messages = " ".join(part for part in (message, inner_message) if part)
 
-    codes = [returncode] + ([inner_code] if inner_code is not None else [])
-    messages = " ".join(part for part in (message, inner_message) if part)
-
-    if inner_tar is not None:
-        if not _tar_is_complete(inner_tar, output_dir):
+        if not _tar_is_complete(staged_tar, output_dir):
             return False, None, codes[-1], _tar_failure_reason("inner")
         if _is_archive_failure(inner_code, inner_message):
             return (
@@ -1170,14 +1236,47 @@ def run_sevenzip_extraction(seven_zip_path, archive_path, output_dir, threads=1)
                 f"7-Zip could not extract it. Details: {_last_message_line(message)}",
             )
 
-        extracted = any(entry != inner_tar for entry in output_dir.iterdir())
-        empty_tar = not _tar_has_members(inner_tar)
-
+        extracted = any(output_dir.iterdir())
+        empty_tar = not _tar_has_members(staged_tar)
         if extracted or empty_tar:
-            inner_tar.unlink()
+            staged_tar.unlink(missing_ok=True)
         if empty_tar:
             extracted = True
-    elif archive_path.name.lower().endswith(".tar"):
+        if not extracted:
+            return False, None, codes[-1], "nothing was extracted"
+        if any(codes):
+            if all(code <= 1 for code in codes):
+                kind = "warning"
+            elif _legacy_only(returncode, message):
+                kind = "legacy"
+            else:
+                kind = "checksum" if "crc" in messages.lower() else "truncated"
+            return True, kind, next(code for code in codes if code), messages
+        return True, None, 0, messages
+
+
+def run_sevenzip_extraction(seven_zip_path, archive_path, output_dir, threads=1):
+    _check_cancelled()
+    output_dir = Path(output_dir)
+    archive_path = Path(archive_path)
+    compound_tar = archive_path.name.lower().endswith(
+        (".tar.gz", ".tar.xz", ".tar.bz2")
+    )
+
+    returncode, message = _sevenzip_pass(
+        seven_zip_path, archive_path, output_dir, threads
+    )
+    _check_cancelled()
+    inner_tar = _single_inner_tar(output_dir) if compound_tar else None
+    if inner_tar is not None:
+        return _extract_compound_tar(
+            seven_zip_path, archive_path, output_dir, returncode, message, inner_tar
+        )
+
+    codes = [returncode]
+    messages = message
+
+    if archive_path.name.lower().endswith(".tar"):
         if not _tar_is_complete(archive_path, output_dir):
             return False, None, returncode, _tar_failure_reason("tar")
         if _is_archive_failure(returncode, message):
@@ -1206,6 +1305,16 @@ def run_sevenzip_extraction(seven_zip_path, archive_path, output_dir, threads=1)
             state, reason = zip_result
 
             if state == "damaged":
+                if (
+                    _is_archive_failure(returncode, message)
+                    and "symbolic link" in message.lower()
+                ):
+                    return (
+                        False,
+                        None,
+                        returncode,
+                        f"7-Zip could not extract it. Details: {_last_message_line(message)}",
+                    )
                 return False, None, returncode, reason
             if _is_archive_failure(returncode, message):
                 return (
@@ -1229,7 +1338,7 @@ def run_sevenzip_extraction(seven_zip_path, archive_path, output_dir, threads=1)
                 f"7-Zip could not extract it. Details: {_last_message_line(message)}",
             )
 
-        extracted = any(output_dir.iterdir())
+        extracted = any(output_dir.iterdir()) or returncode == 0
 
     if not extracted:
         return False, None, codes[-1], "nothing was extracted"
@@ -1375,6 +1484,28 @@ def unique_name(file_path):
             counter += 1
 
 
+def prepare_writable_folder(folder):
+    folder = Path(folder)
+    try:
+        folder.mkdir(exist_ok=True)
+        probe = folder / f".write-test-{os.getpid()}-{threading.get_ident()}"
+        probe.touch()
+    except OSError as exc:
+        raise RuntimeError(
+            f"Cannot write to the current folder ({exc}). "
+            "Move this program to a folder you can write to and run it again."
+        ) from exc
+    for attempt in range(5):
+        try:
+            probe.unlink(missing_ok=True)
+            break
+        except OSError:
+            if attempt == 4:
+                logger.warning("Could not remove write-test file %s", probe)
+            else:
+                sleep(0.02)
+
+
 def record_failure(source, partial, reason):
     source = Path(source)
     failed_dir = source.parent / "Failed-Extracts"
@@ -1400,11 +1531,15 @@ def record_failure(source, partial, reason):
         if empty:
             try:
                 path.rmdir()
-            except OSError:
-                pass
+            except OSError as exc:
+                error = f"Could not remove empty partial directory {path}: {exc}"
+                logger.warning(error)
+                errors.append(error)
             return
         name = (
-            f"{preferred_name}.files" if preferred_name == log_name else preferred_name
+            f"{log_name}.files"
+            if _directory_name_key(preferred_name) == _directory_name_key(log_name)
+            else preferred_name
         )
         try:
             move(str(path), str(unique_name(failed_dir / name)))
@@ -1424,7 +1559,9 @@ def record_failure(source, partial, reason):
 
     timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     try:
-        with (failed_dir / log_name).open("a", encoding="utf-8") as log_file:
+        with (failed_dir / log_name).open(
+            "a", encoding="utf-8", errors="backslashreplace"
+        ) as log_file:
             log_file.write(f"[{timestamp}]\nFile: {source.name}\nReason: {reason}\n\n")
     except OSError as exc:
         error = f"Could not write the failure log in {failed_dir}: {exc}"

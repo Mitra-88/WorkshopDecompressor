@@ -1,4 +1,5 @@
 import bz2
+import gzip
 import io
 import json
 import lzma
@@ -1654,6 +1655,446 @@ class RegressionFixTests(unittest.TestCase):
         self.assertTrue(ok, message)
         self.assertEqual((out / "a.txt").read_bytes(), b"hello")
         self.assertIsNone(utils._zip_verdict(archive, out))
+
+    def test_valid_zip64_archive_extracts(self):
+        data = b"hello"
+        crc = zlib.crc32(data) & 0xFFFFFFFF
+        name = b"a.txt"
+        local = (
+            struct.pack(
+                "<4sHHHHHIIIHH",
+                b"PK\x03\x04",
+                20,
+                0,
+                0,
+                0,
+                0,
+                crc,
+                len(data),
+                len(data),
+                len(name),
+                0,
+            )
+            + name
+        )
+        cd_offset = len(local) + len(data)
+        central = (
+            struct.pack(
+                "<4s6H3I5H2I",
+                b"PK\x01\x02",
+                20,
+                20,
+                0,
+                0,
+                0,
+                0,
+                crc,
+                len(data),
+                len(data),
+                len(name),
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+            )
+            + name
+        )
+        z64_offset = cd_offset + len(central)
+        z64 = struct.pack(
+            "<4sQHHIIQQQQ",
+            b"PK\x06\x06",
+            44,
+            45,
+            45,
+            0,
+            0,
+            1,
+            1,
+            len(central),
+            cd_offset,
+        )
+        locator = struct.pack("<4sIQI", b"PK\x06\x07", 0, z64_offset, 1)
+        eocd = struct.pack(
+            "<4sHHHHIIH", b"PK\x05\x06", 0, 0, 1, 1, len(central), cd_offset, 0
+        )
+        archive = self.tmp / "z64.zip"
+        archive.write_bytes(local + data + central + z64 + locator + eocd)
+        out = self.tmp / "out-z64"
+        out.mkdir()
+
+        ok, _kind, _code, message = run_sevenzip_extraction(
+            str(SEVEN_ZIP), archive, out
+        )
+        self.assertTrue(ok, message)
+        self.assertEqual((out / "a.txt").read_bytes(), data)
+        self.assertIsNone(utils._zip_verdict(archive, out))
+
+    def test_empty_7z_archive_is_valid(self):
+        (self.tmp / "dummy.txt").write_text("x", encoding="utf-8")
+        result = subprocess.run(
+            [str(SEVEN_ZIP), "a", "empty.7z", "-x!dummy.txt"],
+            cwd=self.tmp,
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        (self.tmp / "dummy.txt").unlink()
+        archive = self.tmp / "empty.7z"
+        out = self.tmp / "out-empty-7z"
+        out.mkdir()
+
+        ok, _kind, _code, message = run_sevenzip_extraction(
+            str(SEVEN_ZIP), archive, out
+        )
+        self.assertTrue(ok, message)
+
+    def test_unsigned_stored_data_descriptor_is_accepted(self):
+        data = b"hello"
+        crc = zlib.crc32(data) & 0xFFFFFFFF
+        name = b"a.txt"
+        local = (
+            struct.pack(
+                "<4sHHHHHIIIHH",
+                b"PK\x03\x04",
+                20,
+                0x0008,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                len(name),
+                0,
+            )
+            + name
+        )
+        descriptor = struct.pack("<III", crc, len(data), len(data))
+        cd_offset = len(local) + len(data) + len(descriptor)
+        central = (
+            struct.pack(
+                "<4s6H3I5H2I",
+                b"PK\x01\x02",
+                20,
+                20,
+                0x0008,
+                0,
+                0,
+                0,
+                crc,
+                len(data),
+                len(data),
+                len(name),
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+            )
+            + name
+        )
+        eocd = struct.pack(
+            "<4sHHHHIIH", b"PK\x05\x06", 0, 0, 1, 1, len(central), cd_offset, 0
+        )
+        archive = self.tmp / "unsigned-descriptor.zip"
+        archive.write_bytes(local + data + descriptor + central + eocd)
+        out = self.tmp / "out-unsigned"
+        out.mkdir()
+
+        ok, _kind, _code, message = run_sevenzip_extraction(
+            str(SEVEN_ZIP), archive, out
+        )
+        self.assertTrue(ok, message)
+        self.assertEqual((out / "a.txt").read_bytes(), data)
+        self.assertIsNone(utils._zip_verdict(archive, out))
+
+    @unittest.skipUnless(
+        platform.system() == "Windows", "7-Zip sanitization is Windows-specific"
+    )
+    def test_windows_sanitized_entry_names_are_accepted(self):
+        archive_zip = self.tmp / "sanitize.zip"
+        with zipfile.ZipFile(archive_zip, "w", zipfile.ZIP_STORED) as bundle:
+            bundle.writestr("a?b.txt", b"hello")
+        archive_tar = self.tmp / "sanitize.tar"
+        with tarfile.open(archive_tar, "w") as bundle:
+            info = tarfile.TarInfo("a?b.txt")
+            info.size = 5
+            bundle.addfile(info, io.BytesIO(b"hello"))
+        for archive in (archive_zip, archive_tar):
+            with self.subTest(archive=archive.name):
+                out = self.tmp / f"out-{archive.name}"
+                out.mkdir()
+                ok, _kind, _code, message = run_sevenzip_extraction(
+                    str(SEVEN_ZIP), archive, out
+                )
+                self.assertTrue(ok, message)
+                self.assertEqual((out / "a_b.txt").read_bytes(), b"hello")
+
+    def test_zip_symlink_entry_is_validated_or_reports_7zip_error(self):
+        archive = self.tmp / "symlink.zip"
+        with zipfile.ZipFile(archive, "w", zipfile.ZIP_STORED) as bundle:
+            link = zipfile.ZipInfo("link")
+            link.create_system = 3
+            link.external_attr = 0o120777 << 16
+            bundle.writestr(link, "target.txt")
+            bundle.writestr("target.txt", b"hello")
+        out = self.tmp / "out-symlink"
+        out.mkdir()
+
+        ok, kind, code, message = run_sevenzip_extraction(str(SEVEN_ZIP), archive, out)
+        if platform.system() == "Windows":
+            self.assertFalse(ok)
+            self.assertIn("7-Zip could not extract it", message)
+        else:
+            self.assertTrue(ok, (kind, code, message))
+            self.assertTrue((out / "link").is_symlink())
+
+    def test_zip_central_validation_checks_cancellation(self):
+        self.addCleanup(utils.reset_cancel)
+        archive = self.tmp / "cancel-central.zip"
+        with zipfile.ZipFile(archive, "w", zipfile.ZIP_STORED) as bundle:
+            bundle.writestr("a.txt", b"hello")
+        raw = archive.read_bytes()
+        central = raw.index(b"PK\x01\x02")
+
+        class TriggerArchive:
+            def __init__(self, data):
+                self.data = data
+                self.pos = 0
+                self.triggered = False
+
+            def seek(self, offset):
+                self.pos = offset
+
+            def read(self, size):
+                if size == 46 and not self.triggered:
+                    self.triggered = True
+                    utils.cancel_running_processes()
+                chunk = self.data[self.pos : self.pos + size]
+                self.pos += len(chunk)
+                return chunk
+
+        with self.assertRaises(utils.OperationCancelled):
+            utils._zip_central_result(TriggerArchive(raw), len(raw), central, 1)
+
+    def test_zip_finish_validation_checks_cancellation(self):
+        self.addCleanup(utils.reset_cancel)
+        archive = self.tmp / "cancel-finish.zip"
+        with zipfile.ZipFile(archive, "w", zipfile.ZIP_STORED) as bundle:
+            bundle.writestr("a.txt", b"hello")
+        raw = archive.read_bytes()
+        out = self.tmp / "out-cancel-finish"
+        out.mkdir()
+
+        def fake_central(*_args, **_kwargs):
+            utils.cancel_running_processes()
+            return True
+
+        with (
+            mock.patch.object(utils, "_zip_central_result", side_effect=fake_central),
+            open(archive, "rb") as handle,
+            self.assertRaises(utils.OperationCancelled),
+        ):
+            utils._zip_scan(handle, len(raw), out.resolve())
+
+    def test_tar_symlink_shadowed_by_directory_duplicate_is_rejected(self):
+        link = tarfile.TarInfo("d")
+        link.type = tarfile.SYMTYPE
+        link.linkname = ".."
+        directory = tarfile.TarInfo("d/")
+        directory.type = tarfile.DIRTYPE
+        archive = self._make_tar("shadow.tar", [link, directory])
+        out = self.tmp / "out-shadow"
+        (out / "d").mkdir(parents=True)
+
+        self.assertFalse(utils._tar_is_complete(archive, out))
+
+    def test_compound_tar_member_named_like_inner_tar(self):
+        payload = b"member-payload"
+        inner = self.tmp / "foo.tar"
+        with tarfile.open(inner, "w") as bundle:
+            info = tarfile.TarInfo("foo.tar")
+            info.size = len(payload)
+            bundle.addfile(info, io.BytesIO(payload))
+        archive = self.tmp / "foo.tar.gz"
+        with open(inner, "rb") as source, gzip.open(archive, "wb") as target:
+            shutil.copyfileobj(source, target)
+        inner.unlink()
+        out = self.tmp / "out-compound"
+        out.mkdir()
+
+        ok, _kind, _code, message = run_sevenzip_extraction(
+            str(SEVEN_ZIP), archive, out
+        )
+        self.assertTrue(ok, message)
+        self.assertEqual((out / "foo.tar").read_bytes(), payload)
+
+    def test_record_failure_handles_surrogate_filename(self):
+        source = self.tmp / "bad\udcff.gma"
+        try:
+            source.write_bytes(b"GMAD")
+        except OSError as exc:
+            self.skipTest(f"cannot create surrogate filename: {exc}")
+        result = utils.record_failure(source, None, "boom")
+
+        self.assertNotIn("Could not write the failure log", " ".join(result["errors"]))
+        log = self.tmp / "Failed-Extracts" / "extraction-errors.log"
+        self.assertTrue(log.is_file())
+        self.assertIn("bad\\udcff.gma", log.read_text(encoding="utf-8"))
+
+    def test_record_failure_avoids_case_insensitive_log_collision(self):
+        source = self.tmp / "Extraction-Errors.LOG.zip"
+        source.write_bytes(b"x")
+        partial = self.tmp / "Extraction-Errors.LOG"
+        partial.mkdir()
+        (partial / "x.txt").write_text("x", encoding="utf-8")
+
+        with mock.patch.object(utils.platform, "system", return_value="Windows"):
+            result = utils.record_failure(source, partial, "bad archive")
+
+        failed = self.tmp / "Failed-Extracts"
+        self.assertEqual(result["errors"], [])
+        self.assertTrue((failed / "extraction-errors.log").is_file())
+        self.assertTrue((failed / "extraction-errors.log.files" / "x.txt").is_file())
+
+    def test_record_failure_reports_empty_partial_rmdir_failure(self):
+        source = self.tmp / "bad.gma"
+        source.write_bytes(b"GMAD")
+        partial = self.tmp / "Extracted-Addons" / "Addon"
+        partial.mkdir(parents=True)
+
+        with mock.patch.object(Path, "rmdir", side_effect=PermissionError("locked")):
+            result = utils.record_failure(source, partial, "bad header")
+
+        self.assertTrue(result["errors"])
+        self.assertTrue(partial.exists())
+
+    def test_bin_output_directory_error_is_not_reported_as_7zip_failure(self):
+        bin_file = self.tmp / "a.bin"
+        bin_file.write_bytes(b"x")
+
+        with mock.patch.object(Path, "mkdir", side_effect=PermissionError("denied")):
+            outcome = extract_addons.extract_bin_file(bin_file, "unused")
+
+        self.assertFalse(outcome["success"])
+        self.assertIn("Could not create output folder", outcome["error"])
+        self.assertNotIn("Could not run 7-Zip", outcome["error"])
+
+    @unittest.skipUnless(
+        platform.system() == "Windows", "trailing-dot names collapse on Windows"
+    )
+    def test_windows_archive_stem_with_trailing_dot_avoids_excluded_folder(self):
+        archive = self.tmp / "Failed-Extracts..zip"
+        with zipfile.ZipFile(archive, "w", zipfile.ZIP_STORED) as bundle:
+            bundle.writestr("a.txt", b"hello")
+        leftover = self.tmp / "Leftover"
+        leftover.mkdir()
+
+        outcome = extract_archives.extract_archive(archive, leftover, str(SEVEN_ZIP))
+
+        self.assertTrue(outcome["success"], outcome["error"])
+        self.assertTrue((self.tmp / "Failed-Extracts-1" / "a.txt").is_file())
+        self.assertFalse((self.tmp / "Failed-Extracts").exists())
+
+    def test_failed_archive_partial_keeps_empty_directories_when_quarantine_fails(self):
+        archive = self.tmp / "bad.tar"
+        with tarfile.open(archive, "w") as bundle:
+            directory = tarfile.TarInfo("empty")
+            directory.type = tarfile.DIRTYPE
+            bundle.addfile(directory)
+            file_info = tarfile.TarInfo("a.txt")
+            file_info.size = 5
+            bundle.addfile(file_info, io.BytesIO(b"hello"))
+        archive.write_bytes(archive.read_bytes()[:2048])
+        (self.tmp / "Failed-Extracts").write_text("blocker", encoding="utf-8")
+
+        summary = extract_archives.run_archive_extraction(seven_zip_path=str(SEVEN_ZIP))
+
+        self.assertEqual(summary["failed"], 1)
+        self.assertTrue((self.tmp / "bad" / "empty").is_dir())
+
+    def test_archive_run_checks_writability_before_extracting(self):
+        (self.tmp / "Leftover").mkdir()
+        archive = self.tmp / "a.zip"
+        with zipfile.ZipFile(archive, "w", zipfile.ZIP_STORED) as bundle:
+            bundle.writestr("a.txt", b"hello")
+
+        with (
+            mock.patch.object(Path, "touch", side_effect=PermissionError("denied")),
+            self.assertRaises(RuntimeError) as caught,
+        ):
+            extract_archives.run_archive_extraction(seven_zip_path=str(SEVEN_ZIP))
+
+        self.assertIn("Cannot write to the current folder", str(caught.exception))
+        self.assertFalse((self.tmp / "a").exists())
+
+    def test_strict_probe_is_single_flight(self):
+        path = "probe-fastgmad-concurrent-case"
+        extract_addons._strict_probe_cache.pop(path, None)
+        calls = []
+        barrier = threading.Barrier(8)
+        results = []
+
+        def fake_run(command, **kwargs):
+            calls.append(kwargs)
+            threading.Event().wait(0.1)
+            return subprocess.CompletedProcess(command, 2, "", "usage --strict")
+
+        def worker():
+            barrier.wait()
+            results.append(extract_addons._strict_supported(path))
+
+        with mock.patch.object(extract_addons, "run", side_effect=fake_run):
+            threads = [threading.Thread(target=worker) for _ in range(8)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(results, [True] * 8)
+
+    def test_writability_probe_unlink_failure_is_not_fatal(self):
+        with mock.patch.object(Path, "unlink", side_effect=PermissionError("busy")):
+            extract_addons._prepare_writable_folder(self.tmp)
+
+    def test_extension_fixer_keeps_dangling_symlink_target(self):
+        (self.tmp / "Addon").write_bytes(b"GMADdata")
+        target = self.tmp / "Addon.gma"
+        try:
+            os.symlink("missing", target)
+        except OSError as exc:
+            self.skipTest(f"cannot create symlink: {exc}")
+        failures = []
+
+        renamed = extract_addons.add_extension_to_files_without_format(
+            failures=failures
+        )
+
+        self.assertEqual(renamed, 0)
+        self.assertTrue(target.is_symlink())
+        self.assertEqual(len(failures), 1)
+
+    def test_move_leftover_keeps_dangling_symlink_source(self):
+        real = self.tmp / "real.gma"
+        real.write_bytes(b"GMAD")
+        link = self.tmp / "link.gma"
+        try:
+            os.symlink(real, link)
+        except OSError as exc:
+            self.skipTest(f"cannot create symlink: {exc}")
+        failures = []
+
+        moved = extract_addons.move_files_to_leftover(
+            [real, link], self.tmp / "Leftover", failures=failures
+        )
+
+        self.assertEqual(moved, 2)
+        self.assertEqual(failures, [])
+        self.assertTrue(os.path.lexists(self.tmp / "Leftover" / "link.gma"))
 
 
 class UiAndCliTests(unittest.TestCase):
