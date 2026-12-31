@@ -106,7 +106,7 @@ class SevenZipDetectionTests(unittest.TestCase):
 
         self.assertTrue(outcome["success"], outcome["error"])
         self.assertEqual(outcome["returncode"], 2)
-        self.assertIn("7-Zip reported", outcome["warning"])
+        self.assertIsNone(outcome["warning"])
         extracted_dir = next(self.tmp.glob("Extracted-Bin*"))
         extracted_files = [p for p in extracted_dir.iterdir() if p.is_file()]
         self.assertTrue(extracted_files)
@@ -406,14 +406,18 @@ class SafeExtractionTests(unittest.TestCase):
         self.assertTrue(utils._is_fatal(1, ""))
         self.assertTrue(utils._is_fatal(2, ""))
 
-    def test_legacy_bin_is_a_warning_not_a_failure(self):
+    def test_legacy_bin_trailing_data_is_a_quiet_success(self):
         bin_copy = self.tmp / "Legacy-Addon.bin"
         bin_copy.write_bytes((FIXTURE_DIR / "Legacy-Addon.bin").read_bytes())
 
         outcome = extract_addons.extract_bin_file(bin_copy, str(SEVEN_ZIP))
-
         self.assertTrue(outcome["success"], outcome["error"])
-        self.assertIn("This is normal for legacy .bin addons", outcome["warning"])
+        self.assertIsNone(outcome["warning"])
+
+        utils.strict_mode = True
+        strict_outcome = extract_addons.extract_bin_file(bin_copy, str(SEVEN_ZIP))
+        self.assertTrue(strict_outcome["success"], strict_outcome["error"])
+        self.assertIsNone(strict_outcome["warning"])
 
     def test_failed_source_moves_to_failed_extracts_and_is_not_rescanned(self):
         for name in ("good.gma", "warned.gma", "bad.gma"):

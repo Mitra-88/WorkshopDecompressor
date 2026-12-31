@@ -269,7 +269,15 @@ def extract_bin_file(bin_file, seven_zip_path):
                 partial=extract_dir,
             )
 
-        warning = sevenzip_warning_text(kind, message)
+        if kind == "legacy":
+            warning = None
+            logger.debug(
+                "Ignoring benign legacy .bin trailing data for %s: %s",
+                bin_file.name,
+                message,
+            )
+        else:
+            warning = sevenzip_warning_text(kind, message)
 
         if warning and strict_enabled():
             return _outcome(

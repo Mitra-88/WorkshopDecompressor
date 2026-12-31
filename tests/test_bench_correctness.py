@@ -640,23 +640,30 @@ class VolumeOutputValidationTests(unittest.TestCase):
                 "volume", work, summary, capabilities
             )
             summary_v1 = capabilities.get("fastgmad_summary_v1")
-            expected = {"legacy_bin": 15}
-            if not summary_v1:
-                expected["gma_checksum_unverified"] = 75
+            expected = {} if summary_v1 else {"gma_checksum_unverified": 75}
             self.assertEqual(result["expected_warnings"], expected)
             self.assertEqual(result["observed_warnings"], expected)
-            self.assertEqual(result["status"], "ok_with_expected_warnings", result)
+            expected_status = "ok" if summary_v1 else "ok_with_expected_warnings"
+            self.assertEqual(result["status"], expected_status, result)
             self.assertEqual(result["files"], 75)
             self.assertEqual(len(summary["failures"]), 0)
 
             mutated = copy.deepcopy(summary)
-            mutated["warnings"] = mutated["warnings"][1:]
+            if mutated["warnings"]:
+                mutated["warnings"] = mutated["warnings"][1:]
+            else:
+                mutated["warnings"] = [
+                    {"file": "unexpected.gma", "message": "checksum mismatch"}
+                ]
             mutated["warned"] = len(mutated["warnings"])
             result = bench_fixtures.validate_output(
                 "volume", work, mutated, capabilities
             )
             self.assertEqual(result["status"], "wrong_warning")
-            self.assertIn("warning_counts_mismatch", result["reasons"])
+            if summary_v1:
+                self.assertIn("unexpected_warnings", result["reasons"])
+            else:
+                self.assertIn("warning_counts_mismatch", result["reasons"])
             self.assertIn("summary_warned_mismatch", result["reasons"])
 
 

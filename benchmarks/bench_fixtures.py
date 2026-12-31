@@ -1078,9 +1078,8 @@ def _definition_parts(workload_id):
             "directories_cleaned": 15,
             "failed": 0,
             "succeeded_with_summary_v1": 75,
-            "warnings_with_summary_v1": {"legacy_bin": 15},
+            "warnings_with_summary_v1": {},
             "warnings_without_summary_v1": {
-                "legacy_bin": 15,
                 "gma_checksum_unverified": 75,
             },
             "addon_directories": 75,
@@ -1820,7 +1819,7 @@ def _summary_v1(tool_capabilities):
 
 def _expected_warning_counts(workload_id, summary_v1):
     if workload_id == "volume":
-        counts = {"legacy_bin": VOLUME_TOTAL_BINS}
+        counts = {}
         if not summary_v1:
             counts["gma_checksum_unverified"] = VOLUME_TOTAL_GMAS + VOLUME_TOTAL_BINS
         return counts
@@ -1833,14 +1832,11 @@ def _expected_warning_counts(workload_id, summary_v1):
 
 def _expected_warning_files(workload_id, summary_v1):
     files = []
-    if workload_id == "volume":
+    if workload_id == "volume" and not summary_v1:
+        for index in range(VOLUME_TOTAL_GMAS):
+            files.append(("gma_checksum_unverified", f"volume_{index:03d}.gma"))
         for index in range(VOLUME_TOTAL_BINS):
-            files.append(("legacy_bin", f"legacy_{index:03d}.bin"))
-        if not summary_v1:
-            for index in range(VOLUME_TOTAL_GMAS):
-                files.append(("gma_checksum_unverified", f"volume_{index:03d}.gma"))
-            for index in range(VOLUME_TOTAL_BINS):
-                files.append(("gma_checksum_unverified", f"legacy_{index:03d}.gma"))
+            files.append(("gma_checksum_unverified", f"legacy_{index:03d}.gma"))
     elif workload_id == "fastgmad_single" and not summary_v1:
         for index in range(SINGLE_INSTANCES):
             files.append(("gma_checksum_unverified", f"single_{index}.gma"))

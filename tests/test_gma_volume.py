@@ -85,7 +85,7 @@ class GmaVolumeTests(unittest.TestCase):
         }
         summary = extract_addons.run_addon_extraction(exec_paths)
         capabilities = bench_fixtures.collect_tool_capabilities(exec_paths)
-        expected_warnings = TOTAL_BINS
+        expected_warnings = 0
         if not capabilities.get("fastgmad_summary_v1", True):
             expected_warnings += TOTAL_GMAS + TOTAL_BINS
 

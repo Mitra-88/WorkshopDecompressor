@@ -156,7 +156,7 @@ The cache lifecycle has these protections:
 
 Generated fixtures, caches, and run directories are never committed. By default the CLI creates `wd-bench-cache-*` and `wd-bench-run-*` directories under the operating system temporary directory and removes them in cleanup. A persistent `--fixture-cache` directory is kept for reuse and can be deleted at any time. It must be outside the repository; the fixture layer raises an error if the resolved path is inside the repository.
 
-The harness probes bundled tool capabilities outside timing with `collect_tool_capabilities`. It checks whether `fastgmad` supports `--strict` and whether it emits the version 1 JSON summary line after extracting a tiny probe GMA in a temporary directory. `volume` always expects 15 `legacy_bin` warnings. When the summary line is unavailable, GMA workloads expect additional `gma_checksum_unverified` warnings: 75 in `volume` (90 total warnings after the 15 legacy warnings), 8 in `fastgmad_single`, and 4 in `fastgmad_multi`. Expected warnings produce `ok_with_expected_warnings` rather than a correctness failure.
+The harness probes bundled tool capabilities outside timing with `collect_tool_capabilities`. It checks whether `fastgmad` supports `--strict` and whether it emits the version 1 JSON summary line after extracting a tiny probe GMA in a temporary directory. Legacy `.bin` trailing data is treated as a clean success and produces no warning. When the summary line is unavailable, GMA workloads expect `gma_checksum_unverified` warnings: 75 in `volume`, 8 in `fastgmad_single`, and 4 in `fastgmad_multi`. Expected warnings produce `ok_with_expected_warnings` rather than a correctness failure.
 
 ## Measurement Methods and Platform Differences
 
