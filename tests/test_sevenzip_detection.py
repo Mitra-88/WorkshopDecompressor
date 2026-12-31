@@ -1253,6 +1253,18 @@ class RegressionFixTests(unittest.TestCase):
         self.assertTrue((hidden / "b").is_file())
         self.assertFalse((hidden / "b.gma").exists())
 
+    def test_hidden_archive_paths_are_skipped(self):
+        (self.tmp / "keep.zip").write_bytes(b"x")
+        (self.tmp / ".hidden.zip").write_bytes(b"x")
+        hidden = self.tmp / ".hidden"
+        hidden.mkdir()
+        (hidden / "nested.zip").write_bytes(b"x")
+
+        self.assertEqual(
+            extract_archives.find_archives(self.tmp),
+            [self.tmp / "keep.zip"],
+        )
+
     def test_symlinked_addon_directory_is_not_discovered(self):
         target = self.tmp / "real"
         target.mkdir()
@@ -1270,6 +1282,24 @@ class RegressionFixTests(unittest.TestCase):
             self.skipTest(f"cannot create directory link: {exc}")
 
         self.assertEqual(extract_addons.find_files_with_extension(".gma", self.tmp), [])
+
+    def test_symlinked_archive_directory_is_not_discovered(self):
+        target = self.tmp / "real"
+        target.mkdir()
+        link = self.tmp / "thing.zip"
+        try:
+            if platform.system() == "Windows":
+                subprocess.run(
+                    ["cmd", "/c", "mklink", "/J", str(link), str(target)],
+                    check=True,
+                    capture_output=True,
+                )
+            else:
+                os.symlink(target, link, target_is_directory=True)
+        except (OSError, subprocess.SubprocessError) as exc:
+            self.skipTest(f"cannot create directory link: {exc}")
+
+        self.assertEqual(extract_archives.find_archives(self.tmp), [])
 
     def test_archive_output_skips_dangling_symlink(self):
         link = self.tmp / "dangling"

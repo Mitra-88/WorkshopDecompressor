@@ -81,11 +81,19 @@ def find_archives(start_dir="."):
     archives = []
 
     for root, dirnames, filenames in Path(start_dir).walk():
-        dirnames[:] = [d for d in dirnames if not is_excluded_directory(d)]
+        dirnames[:] = [
+            d
+            for d in dirnames
+            if not d.startswith(".") and not is_excluded_directory(d)
+        ]
         for filename in filenames:
+            if filename.startswith("."):
+                continue
             ext = _get_archive_extension(filename)
             if ext in ARCHIVE_EXTENSIONS:
-                archives.append(Path(root) / filename)
+                path = Path(root) / filename
+                if path.is_file():
+                    archives.append(path)
 
     return archives
 
