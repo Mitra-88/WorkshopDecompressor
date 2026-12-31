@@ -14,12 +14,15 @@ FASTMGMAD_OUTPUT = "Fastgmad 0.8.0\nProfile release\nBuilt 2026-12-29 04:51:20 U
 
 
 class FreezeToolVersionsTests(unittest.TestCase):
-    def _run_main(self, fastgmad_result):
+    def _run_main(self, fastgmad_result, seven_zip_result=None):
         tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self._last_tmp = tmp
 
         def fake_run(command, **kwargs):
             binary = Path(command[0]).name.lower()
             if "7z" in binary:
+                if seven_zip_result is not None:
+                    return seven_zip_result(command, kwargs)
                 return subprocess.CompletedProcess(command, 0, SEVEN_ZIP_OUTPUT, "")
             return fastgmad_result(command)
 
@@ -72,6 +75,44 @@ class FreezeToolVersionsTests(unittest.TestCase):
         content, _run = self._run_main(missing)
 
         self.assertIn("Fastgmad N/A\n", content)
+
+    def test_main_reports_unavailable_when_sevenzip_times_out(self):
+        seen = {}
+
+        def timeout(command, kwargs):
+            seen.update(kwargs)
+            raise subprocess.TimeoutExpired(command, kwargs.get("timeout"))
+
+        def fastgmad(command):
+            return subprocess.CompletedProcess(command, 0, FASTMGMAD_OUTPUT, "")
+
+        content, _run = self._run_main(fastgmad, seven_zip_result=timeout)
+
+        self.assertIn("7-Zip N/A\n", content)
+        self.assertEqual(seen.get("timeout"), 10)
+
+    def test_main_reports_unavailable_when_sevenzip_cannot_start(self):
+        def missing(_command, _kwargs):
+            raise OSError("missing")
+
+        def fastgmad(command):
+            return subprocess.CompletedProcess(command, 0, FASTMGMAD_OUTPUT, "")
+
+        content, _run = self._run_main(fastgmad, seven_zip_result=missing)
+
+        self.assertIn("7-Zip N/A\n", content)
+
+    def test_main_writes_build_date_metadata(self):
+        def fastgmad(command):
+            return subprocess.CompletedProcess(command, 0, FASTMGMAD_OUTPUT, "")
+
+        self._run_main(fastgmad)
+
+        text = (self._last_tmp / "build_date.txt").read_text(encoding="utf-8")
+        self.assertRegex(
+            text,
+            r"^\d{4}-\d{2}-\d{2} \([A-Za-z]+, [A-Za-z]+ \d{2}\) UTC\n?$",
+        )
 
 
 class FastRunnerTests(unittest.TestCase):

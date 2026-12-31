@@ -14,7 +14,7 @@ from pathlib import Path
 from subprocess import SubprocessError
 from unittest import mock
 
-from workshop_decompressor import get_executable
+from workshop_decompressor import extract_archives, get_executable
 
 FAKE_EXE = b"MZ fake executable bytes"
 FASTMAD_NAME = get_executable._executables_for(platform.system())["fastgmad"]
@@ -327,6 +327,37 @@ class ToolRecoveryTests(unittest.TestCase):
         self.assertEqual(recovered, {})
         self.assertFalse((self.tmp / FASTMAD_NAME).exists())
 
+    def test_recover_removes_tool_that_cannot_be_started(self):
+        archive = self._make_zip({FASTMAD_NAME: FAKE_EXE})
+
+        original_fetch = get_executable._fetch_release_asset
+        original_download = get_executable._download_verified
+        original_smoke = get_executable._startup_failure
+
+        get_executable._fetch_release_asset = lambda repo, keyword: (
+            "https://example/bundle.zip",
+            "sha256",
+            "0" * 64,
+            100,
+        )
+        get_executable._download_verified = (
+            lambda url, algo, expected_hash, expected_size, temp_path, progress_factory=None: (
+                shutil.copyfile(archive, temp_path) or True
+            )
+        )
+        get_executable._startup_failure = lambda exe, tool=None: (
+            "it could not be started"
+        )
+        try:
+            recovered = get_executable._recover_missing_tools(["fastgmad"], self.tmp)
+        finally:
+            get_executable._fetch_release_asset = original_fetch
+            get_executable._download_verified = original_download
+            get_executable._startup_failure = original_smoke
+
+        self.assertEqual(recovered, {})
+        self.assertFalse((self.tmp / FASTMAD_NAME).exists())
+
     def test_recover_keeps_tool_after_startup_timeout(self):
         archive = self._make_zip({FASTMAD_NAME: FAKE_EXE})
 
@@ -551,11 +582,50 @@ class ToolRecoveryTests(unittest.TestCase):
             side_effect=RuntimeError("encrypted"),
         ):
             ok = get_executable._extract_tool(archive, FASTMAD_NAME, self.tmp / "out")
-        self.assertFalse(ok)
+        self.assertIsNone(ok)
         self.assertEqual(
             [path for path in self.tmp.iterdir() if path.name.endswith(".part")],
             [],
         )
+
+    def test_recover_reports_extraction_error_not_missing_member(self):
+        archive = self._make_zip({FASTMAD_NAME: FAKE_EXE})
+        original_fetch = get_executable._fetch_release_asset
+        original_download = get_executable._download_verified
+        original_smoke = get_executable._startup_failure
+        get_executable._fetch_release_asset = lambda repo, keyword: (
+            "https://example/bundle.zip",
+            "sha256",
+            "0" * 64,
+            100,
+        )
+        get_executable._download_verified = (
+            lambda url, algo, expected_hash, expected_size, temp_path, progress_factory=None: (
+                shutil.copyfile(archive, temp_path) or True
+            )
+        )
+        get_executable._startup_failure = lambda exe, tool=None: None
+        try:
+            with (
+                mock.patch.object(
+                    get_executable.zipfile.ZipFile,
+                    "open",
+                    side_effect=RuntimeError("encrypted"),
+                ),
+                self.assertLogs("workshop.executables", level="WARNING") as logs,
+            ):
+                recovered = get_executable._recover_missing_tools(
+                    ["fastgmad"], self.tmp
+                )
+        finally:
+            get_executable._fetch_release_asset = original_fetch
+            get_executable._download_verified = original_download
+            get_executable._startup_failure = original_smoke
+
+        self.assertEqual(recovered, {})
+        output = "\n".join(logs.output)
+        self.assertIn("Could not extract", output)
+        self.assertNotIn("did not contain", output)
 
     def test_extract_tool_uses_unique_temp_files(self):
         archive = self._make_zip({FASTMAD_NAME: FAKE_EXE})
@@ -602,14 +672,56 @@ class ToolResolutionTests(unittest.TestCase):
         os.chdir(self._old_cwd)
         shutil.rmtree(self.tmp, ignore_errors=True)
 
-    def _locate_with(self, base_dir, meipass):
+    def _locate_with(self, base_dir, meipass, names=None):
         original_base = get_executable._get_base_dir
         get_executable._get_base_dir = lambda: base_dir
         try:
             with mock.patch.object(sys, "_MEIPASS", str(meipass), create=True):
-                return get_executable.locate_executables()
+                if names is None:
+                    return get_executable.locate_executables()
+                return get_executable.locate_executables(names=names)
         finally:
             get_executable._get_base_dir = original_base
+
+    def test_locate_executables_can_require_only_sevenzip(self):
+        system = platform.system()
+        exe_names = get_executable._executables_for(system)
+        base_dir = self.tmp / "app"
+        bundled = base_dir / "resources" / "bin" / system
+        bundled.mkdir(parents=True)
+        (bundled / exe_names["7z"]).write_bytes(b"7z")
+        meipass = self.tmp / "meipass"
+
+        found, missing, rows, _bin_dir = self._locate_with(
+            base_dir, meipass, names=("7z",)
+        )
+
+        self.assertEqual(set(found), {"7z"})
+        self.assertEqual(missing, [])
+        self.assertEqual([row["name"] for row in rows], ["7z"])
+
+    def test_archive_main_requests_only_sevenzip(self):
+        calls = []
+
+        def fake_ensure(names=None):
+            calls.append(names)
+            return {"7z": "unused"}
+
+        with (
+            mock.patch.object(extract_archives, "_warning_confirmed", True),
+            mock.patch.object(
+                extract_archives, "ensure_executable_paths", side_effect=fake_ensure
+            ),
+            mock.patch.object(
+                extract_archives,
+                "run_archive_extraction",
+                return_value={"found": 0},
+            ),
+            mock.patch.object(extract_archives.ui, "render_archive_summary"),
+        ):
+            extract_archives.main()
+
+        self.assertEqual(calls, [("7z",)])
 
     def test_bundled_meipass_fallback_when_missing_beside_exe(self):
         system = platform.system()

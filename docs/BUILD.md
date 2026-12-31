@@ -24,10 +24,10 @@ uv run python scripts/freeze_tool_versions.py
 ```
 
 > [!NOTE]
-> The `git rev-parse` line is optional. Without it, the build still works and the version string shows `(release)` or `(dev)` instead of the commit hash. `freeze_tool_versions.py` is also optional, but without it Build Info shows `N/A` for package versions.
+> The `git rev-parse` line is optional. Without it, the build still works and the version string shows `(release)` or `(dev)` instead of the commit hash. `freeze_tool_versions.py` is also optional, but without it Build Info shows `N/A` for package versions and `unknown` for the build date.
 
 ```sh
-uv run pyinstaller --noconfirm --onefile --console --icon "assets/icon/WorkshopDecompressor.ico" --name "WorkshopDecompressor" --clean --optimize 2 --version-file "version.txt" --add-data "build_commit.txt;." --add-data "build_tools.txt;." --add-data "resources/bin/Windows;resources/bin/Windows" --paths . "main.py"
+uv run pyinstaller --noconfirm --onefile --console --icon "assets/icon/WorkshopDecompressor.ico" --name "WorkshopDecompressor" --clean --optimize 2 --version-file "version.txt" --add-data "build_commit.txt;." --add-data "build_tools.txt;." --add-data "build_date.txt;." --add-data "resources/bin/Windows;resources/bin/Windows" --paths . "main.py"
 ```
 
 ## Linux and macOS
@@ -43,7 +43,7 @@ uv run python scripts/freeze_tool_versions.py
 ```
 
 ```sh
-uv run pyinstaller --noconfirm --onefile --console --strip --name "WorkshopDecompressor" --clean --optimize 2 --add-data "build_commit.txt:." --add-data "build_tools.txt:." --add-data "resources/bin/Linux:resources/bin/Linux" --paths . "main.py"
+uv run pyinstaller --noconfirm --onefile --console --strip --name "WorkshopDecompressor" --clean --optimize 2 --add-data "build_commit.txt:." --add-data "build_tools.txt:." --add-data "build_date.txt:." --add-data "resources/bin/Linux:resources/bin/Linux" --paths . "main.py"
 ```
 
 Replace `Linux` with `Darwin` for macOS. Linux and macOS builds need `7zz` and `fastgmad` under `resources/bin/<OS>`.
@@ -83,4 +83,4 @@ uv run python -m tests.test_gma_volume --generate-only
 - `third_party/7zip`, `third_party/fastgmad`, and `third_party/gmad` are Git submodules. Build or edit those tools in their own repositories, then update the parent submodule pointer.
 - The root `Cargo.toml` mirrors the fastgmad workspace for root-level Cargo commands and editor support. `third_party/fastgmad/Cargo.toml` remains the standalone workspace used by its CI; keep the profiles, `[workspace.package]` version, and both `Cargo.lock` files in sync.
 - The version string `3.0.0` must match in `workshop_decompressor/utils.py` (`APP_VERSION`), `version.txt`, and `pyproject.toml`.
-- `build_commit.txt` and `build_tools.txt` are generated at the repository root, ignored by Git, and bundled into the executable. `build_tools.txt` records PyInstaller, Rich, 7-Zip `name version`, and Fastgmad `--version` when the bundled binary supports it.
+- `build_commit.txt`, `build_tools.txt`, and `build_date.txt` are generated at the repository root, ignored by Git, and bundled into the executable. `build_tools.txt` records PyInstaller, Rich, 7-Zip `name version`, and Fastgmad `--version` when the bundled binary supports it. `build_date.txt` records the UTC build timestamp from `freeze_tool_versions.py`; if it is missing, Build Info shows `unknown`.

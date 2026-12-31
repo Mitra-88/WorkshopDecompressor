@@ -299,7 +299,7 @@ def _extract_tool(archive_path, member_name, dest_path):
                 with bundle.extractfile(match) as src, open(temp_path, "wb") as out:
                     shutil.copyfileobj(src, out)
         else:
-            return False
+            return None
 
         for attempt in range(5):
             try:
@@ -312,7 +312,7 @@ def _extract_tool(archive_path, member_name, dest_path):
         return False
     except Exception as exc:  # noqa: BLE001
         logger.debug("Could not extract %s from %s: %s", member_name, archive_path, exc)
-        return False
+        return None
     finally:
         _unlink_quiet(temp_path)
 
@@ -382,7 +382,7 @@ def _is_cpu_failure_reason(reason):
 
 
 def _is_transient_startup_failure(reason):
-    return reason in ("it did not finish starting up", "it could not be started")
+    return reason == "it did not finish starting up"
 
 
 def _recover_missing_tools(missing, bin_dir, progress_factory=None):
@@ -439,9 +439,17 @@ def _recover_missing_tools(missing, bin_dir, progress_factory=None):
             logger.info("Checksum verified, extracting the tool...")
             filename = filenames[name]
 
-            if not _extract_tool(temp_archive, filename, bin_dir / filename):
+            extracted = _extract_tool(temp_archive, filename, bin_dir / filename)
+            if extracted is False:
                 logger.warning(
                     "The %s nightly bundle did not contain %s.", repo, filename
+                )
+                continue
+            if extracted is None:
+                logger.warning(
+                    "Could not extract %s from the %s nightly bundle.",
+                    filename,
+                    repo,
                 )
                 continue
         finally:
@@ -527,7 +535,7 @@ def _display_path(path):
         return path.as_posix()
 
 
-def locate_executables():
+def locate_executables(names=None):
     system = platform.system()
     bin_dir = _get_base_dir() / "resources" / "bin" / system
     bundled_bin_dir = _bundled_bin_dir(system)
@@ -535,8 +543,13 @@ def locate_executables():
     found = {}
     missing = []
     rows = []
+    executables = _executables_for(system)
+    if names is not None:
+        executables = {
+            name: filename for name, filename in executables.items() if name in names
+        }
 
-    for name, filename in _executables_for(system).items():
+    for name, filename in executables.items():
         expected_path = bin_dir / filename
         full_path = expected_path
         exists = full_path.is_file()
@@ -575,8 +588,8 @@ def _unusable_on_this_cpu(found):
     return reasons
 
 
-def ensure_executable_paths():
-    found, missing, rows, bin_dir = locate_executables()
+def ensure_executable_paths(names=None):
+    found, missing, rows, bin_dir = locate_executables(names=names)
 
     ui.render_rule("Tool Setup")
     ui.render_tool_status(rows)

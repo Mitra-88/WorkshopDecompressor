@@ -5,6 +5,7 @@ import struct
 import sys
 import tarfile
 import threading
+import unicodedata
 import zlib
 from collections import deque
 from datetime import datetime
@@ -24,6 +25,16 @@ from subprocess import (
 from typing import NamedTuple
 
 logger = logging.getLogger("workshop.utils")
+
+
+class OperationCancelled(RuntimeError):
+    pass
+
+
+def _check_cancelled():
+    if _cancel_event.is_set():
+        raise OperationCancelled("Operation cancelled")
+
 
 excluded_directories = frozenset(
     {"Bin", "Leftover", "_internal", "Extracted-Addons", "Failed-Extracts"}
@@ -49,8 +60,16 @@ def env_flag(name):
 def _path_key(path):
     key = os.path.normcase(os.path.abspath(path))
     if platform.system() == "Darwin":
-        key = key.casefold()
+        key = unicodedata.normalize("NFD", key).casefold()
     return key
+
+
+def _path_is_within(path, root_keys):
+    key = _path_key(path)
+    return any(
+        key == root or key.startswith(root.rstrip(os.sep) + os.sep)
+        for root in root_keys
+    )
 
 
 def _directory_name_key(name):
@@ -133,6 +152,11 @@ def reset_cancel():
     _cancel_event.clear()
 
 
+def reset_unique_names():
+    with _unique_name_lock:
+        _reserved_paths.clear()
+
+
 def cancel_running_processes():
     with _active_processes_lock:
         _cancel_event.set()
@@ -141,6 +165,21 @@ def cancel_running_processes():
         if process.poll() is None:
             try:
                 process.terminate()
+            except OSError:
+                pass
+    for process in processes:
+        if process.poll() is not None:
+            continue
+        try:
+            process.wait(timeout=1)
+        except TimeoutExpired:
+            try:
+                process.kill()
+            except OSError:
+                pass
+        except OSError:
+            try:
+                process.kill()
             except OSError:
                 pass
 
@@ -166,13 +205,16 @@ def _git_commit():
         return "dev"
 
 
-def _build_time():
+def _build_date():
     if getattr(sys, "frozen", False):
         try:
-            return datetime.fromtimestamp(Path(sys.executable).stat().st_mtime)
-        except OSError:
-            pass
-    return datetime.now()
+            value = (Path(getattr(sys, "_MEIPASS", ".")) / "build_date.txt").read_text(
+                encoding="utf-8"
+            )
+            return value.strip() or "unknown"
+        except OSError, ValueError:
+            return "unknown"
+    return datetime.now().strftime("%Y-%m-%d (%A, %B %d)")
 
 
 def _package_version(name):
@@ -200,7 +242,7 @@ def _tool_versions():
 
 APP_VERSION = "3.0.0"
 app_version = f"v{APP_VERSION} ({_git_commit()})"
-build_date = _build_time().strftime("%Y-%m-%d (%A, %B %d)")
+build_date = _build_date()
 python_version = platform.python_version()
 tool_versions = _tool_versions()
 
@@ -477,6 +519,15 @@ def _is_fatal(returncode, message):
     return not _legacy_only(returncode, message)
 
 
+def _is_cut_warning(message):
+    lowered = message.lower()
+    return "unexpected end of archive" in lowered or "unexpected end of data" in lowered
+
+
+def _is_archive_failure(returncode, message):
+    return _is_fatal(returncode, message) and not _is_cut_warning(message)
+
+
 def _tar_has_end_marker(tar_path, end_offset):
     try:
         total = Path(tar_path).stat().st_size
@@ -501,23 +552,40 @@ def _tar_link_is_safe(output_root, base, target):
         return False
 
 
+def _tar_member_path(output_root, name):
+    candidate = Path(name)
+    if candidate.is_absolute() or candidate.drive or name.startswith(("/", "\\")):
+        return None
+    try:
+        extracted = Path(os.path.normpath(os.path.join(output_root, name)))
+    except OSError, ValueError:
+        return None
+    return extracted if extracted.is_relative_to(output_root) else None
+
+
 def _tar_has_members(tar_path):
     try:
         with tarfile.open(tar_path, "r:") as archive:
-            return archive.next() is not None
-    except OSError, tarfile.TarError, EOFError, ValueError:
+            while (member := archive.next()) is not None:
+                _check_cancelled()
+                if Path(member.name).parts:
+                    return True
+            return False
+    except OSError, tarfile.TarError, EOFError, ValueError, IndexError:
         return True
 
 
 def _tar_is_complete(tar_path, output_dir):
+    _check_cancelled()
     output_root = Path(output_dir).resolve()
     members = []
     try:
         with tarfile.open(tar_path, "r:") as archive:
             while (member := archive.next()) is not None:
+                _check_cancelled()
                 members.append(member)
             end_offset = archive.offset
-    except OSError, tarfile.TarError, EOFError, ValueError:
+    except OSError, tarfile.TarError, EOFError, ValueError, IndexError:
         return False
     if not _tar_has_end_marker(tar_path, end_offset):
         return False
@@ -525,34 +593,57 @@ def _tar_is_complete(tar_path, output_dir):
     resolved = []
     last_occurrence = {}
     for member in members:
+        _check_cancelled()
         if not member.name:
             return False
-        try:
-            extracted = (Path(output_dir) / member.name).resolve()
-        except OSError:
+        extracted = _tar_member_path(output_root, member.name)
+        if extracted is None:
             return False
-        if not extracted.is_relative_to(output_root):
-            return False
+        if extracted != output_root:
+            try:
+                if not extracted.parent.resolve().is_relative_to(output_root):
+                    return False
+            except OSError:
+                return False
         resolved.append(extracted)
-        last_occurrence[extracted] = member
+        last_occurrence[_path_key(extracted)] = member
 
     for member, extracted in zip(members, resolved):
-        if member.isfile() and last_occurrence[extracted] is member:
+        _check_cancelled()
+        key = _path_key(extracted)
+        if last_occurrence[key] is not member:
+            continue
+        if member.isfile():
             try:
-                if not extracted.is_file() or extracted.stat().st_size != member.size:
+                if (
+                    not extracted.is_file()
+                    or extracted.is_symlink()
+                    or extracted.stat().st_size != member.size
+                ):
                     return False
             except OSError:
                 return False
         elif member.issym():
-            if not _tar_link_is_safe(output_root, extracted.parent, member.linkname):
+            try:
+                base = extracted.parent.resolve()
+            except OSError:
+                return False
+            if not _tar_link_is_safe(output_root, base, member.linkname):
+                return False
+            try:
+                if not extracted.is_symlink():
+                    return False
+                if not _tar_link_is_safe(output_root, base, os.readlink(extracted)):
+                    return False
+            except OSError:
                 return False
         elif member.islnk():
+            target = _tar_member_path(output_root, member.linkname)
+            if target is None:
+                return False
             if not _tar_link_is_safe(output_root, output_root, member.linkname):
                 return False
             try:
-                target = (output_root / member.linkname).resolve()
-                if not target.is_relative_to(output_root):
-                    return False
                 if not target.exists() or not extracted.exists():
                     return False
             except OSError:
@@ -619,6 +710,7 @@ def _zip_entry_data(archive, start, method, csize, usize, crc):
         remaining = csize
 
         while remaining:
+            _check_cancelled()
             chunk = archive.read(min(_ZIP_CHUNK, remaining))
             if not chunk:
                 return "cut", 0
@@ -633,6 +725,7 @@ def _zip_entry_data(archive, start, method, csize, usize, crc):
     remaining = csize
 
     while remaining:
+        _check_cancelled()
         chunk = archive.read(min(_ZIP_CHUNK, remaining))
         if not chunk:
             return "cut", 0
@@ -680,6 +773,7 @@ def _zip_streamed_deflate(archive, start):
     consumed = 0
 
     while not decompressor.eof:
+        _check_cancelled()
         chunk = archive.read(_ZIP_CHUNK)
         if not chunk:
             return "cut", 0, 0
@@ -717,7 +811,54 @@ def _zip_streamed_deflate(archive, start):
     return "bad", 0, 0
 
 
+def _zip_streamed_stored(archive, total, start):
+    archive.seek(start)
+    read_pos = start
+    pending = b""
+    data_hash = 0
+    saw_signature = False
+
+    while read_pos < total:
+        _check_cancelled()
+        base = read_pos - len(pending)
+        archive.seek(read_pos)
+        chunk = archive.read(min(_ZIP_CHUNK, total - read_pos))
+        if not chunk:
+            break
+        buffer = pending + chunk
+        search_from = 0
+        while True:
+            index = buffer.find(_ZIP_DESCRIPTOR, search_from)
+            if index < 0:
+                break
+            saw_signature = True
+            candidate = base + index
+            data_len = candidate - start
+            candidate_hash = zlib.crc32(buffer[:index], data_hash)
+            archive.seek(candidate + 4)
+            descriptor = archive.read(20)
+            for zip64, size in ((False, 12), (True, 20)):
+                if len(descriptor) < size:
+                    continue
+                fmt = "<IQQ" if zip64 else "<III"
+                crc, csize, usize = struct.unpack_from(fmt, descriptor)
+                if crc == candidate_hash and csize == data_len and usize == data_len:
+                    return "ok", candidate + 4 + size, data_len
+            search_from = index + 1
+
+        read_pos += len(chunk)
+        if len(buffer) > 3:
+            safe_len = len(buffer) - 3
+            data_hash = zlib.crc32(buffer[:safe_len], data_hash)
+            pending = buffer[safe_len:]
+        else:
+            pending = buffer
+
+    return ("bad" if saw_signature else "cut"), 0, 0
+
+
 def _zip_verdict(zip_path, output_dir):
+    _check_cancelled()
     try:
         total = Path(zip_path).stat().st_size
         with open(zip_path, "rb") as archive:
@@ -726,14 +867,115 @@ def _zip_verdict(zip_path, output_dir):
         return None
 
 
+def _zip_unicode_path(extra, name_bytes):
+    offset = 0
+    while offset + 4 <= len(extra):
+        header_id, size = struct.unpack_from("<HH", extra, offset)
+        data = extra[offset + 4 : offset + 4 + size]
+        if len(data) != size:
+            return None
+        if header_id == 0x7075 and len(data) >= 5 and data[0] == 1:
+            crc = struct.unpack_from("<I", data, 1)[0]
+            if crc == zlib.crc32(name_bytes) & 0xFFFFFFFF:
+                try:
+                    return data[5:].decode("utf-8")
+                except UnicodeDecodeError:
+                    return None
+        offset += 4 + size
+    return None
+
+
+def _zip_central_result(archive, total, offset, local_count):
+    central_start = offset
+    entries = 0
+
+    while offset < total:
+        archive.seek(offset)
+        signature = archive.read(4)
+
+        if signature == _ZIP_END:
+            if total - offset < 22:
+                return "The archive is damaged: its file list could not be read."
+            archive.seek(offset)
+            raw = archive.read(22)
+            (
+                _signature,
+                disk,
+                cd_disk,
+                entries_disk,
+                entries_total,
+                cd_size,
+                cd_offset,
+                comment_len,
+            ) = struct.unpack("<4sHHHHIIH", raw)
+            if (
+                entries_total == 0xFFFF
+                or entries_disk == 0xFFFF
+                or cd_size == 0xFFFFFFFF
+                or cd_offset == 0xFFFFFFFF
+            ):
+                return None
+            if disk or cd_disk or entries_disk != entries_total:
+                return "The archive is damaged: its file list could not be read."
+            if entries_total != local_count or entries != local_count:
+                return "The archive is damaged: its file list could not be read."
+            if cd_size != offset - central_start or cd_offset != central_start:
+                return "The archive is damaged: its file list could not be read."
+            if total < offset + 22 + comment_len:
+                return "The archive is damaged: its file list could not be read."
+            return True
+
+        if signature != _ZIP_CENTRAL:
+            return "The archive is damaged: its file list could not be read."
+        if total - offset < 46:
+            return "The archive is damaged: its file list could not be read."
+        archive.seek(offset)
+        header = archive.read(46)
+        if len(header) < 46:
+            return "The archive is damaged: its file list could not be read."
+        (
+            _signature,
+            _version_made,
+            _version_needed,
+            _flags,
+            _method,
+            _time,
+            _date,
+            _crc,
+            csize,
+            usize,
+            name_len,
+            extra_len,
+            comment_len,
+            disk_start,
+            _internal_attrs,
+            _external_attrs,
+            local_offset,
+        ) = struct.unpack("<4s6H3I5H2I", header)
+        if csize == 0xFFFFFFFF or usize == 0xFFFFFFFF or local_offset == 0xFFFFFFFF:
+            return None
+        if disk_start == 0xFFFF:
+            return None
+        if name_len == 0:
+            return "The archive is damaged: its file list could not be read."
+        next_offset = offset + 46 + name_len + extra_len + comment_len
+        if next_offset > total:
+            return "The archive is damaged: its file list could not be read."
+        entries += 1
+        offset = next_offset
+
+    return "The archive is damaged: its file list could not be read."
+
+
 def _zip_scan(archive, total, output_root):
     if total == 0:
         return "damaged", "The archive is damaged: its file list could not be read."
     offset = 0
+    local_count = 0
     outputs = {}
 
     def _finish():
-        for extracted, (name, usize) in outputs.items():
+        for name, usize, extracted in outputs.values():
             try:
                 complete = extracted.is_file() and extracted.stat().st_size == usize
             except OSError:
@@ -746,23 +988,16 @@ def _zip_scan(archive, total, output_root):
         return "ok", None
 
     while offset < total:
+        _check_cancelled()
         archive.seek(offset)
         signature = archive.read(4)
 
-        if signature == _ZIP_CENTRAL:
-            if total - offset < 46:
-                return (
-                    "damaged",
-                    "The archive is damaged: its file list could not be read.",
-                )
-            return _finish()
-
-        if signature == _ZIP_END:
-            if total - offset < 22:
-                return (
-                    "damaged",
-                    "The archive is damaged: its file list could not be read.",
-                )
+        if signature == _ZIP_CENTRAL or signature == _ZIP_END:
+            result = _zip_central_result(archive, total, offset, local_count)
+            if result is None:
+                return None
+            if result is not True:
+                return "damaged", result
             return _finish()
 
         if signature != _ZIP_LOCAL:
@@ -780,6 +1015,7 @@ def _zip_scan(archive, total, output_root):
                 )
             return None
 
+        local_count += 1
         header = signature + archive.read(26)
 
         if len(header) < 30:
@@ -818,14 +1054,23 @@ def _zip_scan(archive, total, output_root):
             name = name_bytes.decode("utf-8" if flags & 0x800 else "cp437")
         except UnicodeDecodeError:
             return None
+        if not flags & 0x800:
+            unicode_name = _zip_unicode_path(extra, name_bytes)
+            if unicode_name is not None:
+                name = unicode_name
 
         data_start = offset + 30 + name_length + extra_length
 
         if flags & 0x08:
-            if method != 8 or csize or usize or crc:
+            if method not in (0, 8) or csize or usize or crc:
                 return None
 
-            state, next_offset, usize = _zip_streamed_deflate(archive, data_start)
+            if method == 0:
+                state, next_offset, usize = _zip_streamed_stored(
+                    archive, total, data_start
+                )
+            else:
+                state, next_offset, usize = _zip_streamed_deflate(archive, data_start)
 
             if state is None:
                 return None
@@ -864,7 +1109,7 @@ def _zip_scan(archive, total, output_root):
             if not inside:
                 return None
 
-            outputs[extracted] = (name, usize)
+            outputs[_path_key(extracted)] = (name, usize, extracted)
 
         offset = next_offset
 
@@ -884,6 +1129,7 @@ def _zip_warning_kind(messages):
 
 
 def run_sevenzip_extraction(seven_zip_path, archive_path, output_dir, threads=1):
+    _check_cancelled()
     output_dir = Path(output_dir)
     archive_path = Path(archive_path)
     compound_tar = archive_path.name.lower().endswith(
@@ -893,6 +1139,7 @@ def run_sevenzip_extraction(seven_zip_path, archive_path, output_dir, threads=1)
     returncode, message = _sevenzip_pass(
         seven_zip_path, archive_path, output_dir, threads
     )
+    _check_cancelled()
     inner_tar = _single_inner_tar(output_dir) if compound_tar else None
     inner_code = inner_message = None
 
@@ -900,6 +1147,7 @@ def run_sevenzip_extraction(seven_zip_path, archive_path, output_dir, threads=1)
         inner_code, inner_message = _sevenzip_pass(
             seven_zip_path, inner_tar, output_dir
         )
+        _check_cancelled()
 
     codes = [returncode] + ([inner_code] if inner_code is not None else [])
     messages = " ".join(part for part in (message, inner_message) if part)
@@ -907,12 +1155,19 @@ def run_sevenzip_extraction(seven_zip_path, archive_path, output_dir, threads=1)
     if inner_tar is not None:
         if not _tar_is_complete(inner_tar, output_dir):
             return False, None, codes[-1], _tar_failure_reason("inner")
-        if _is_fatal(inner_code, inner_message):
+        if _is_archive_failure(inner_code, inner_message):
             return (
                 False,
                 None,
                 inner_code,
                 f"7-Zip could not extract the inner tar. Details: {_last_message_line(inner_message)}",
+            )
+        if _is_archive_failure(returncode, message):
+            return (
+                False,
+                None,
+                returncode,
+                f"7-Zip could not extract it. Details: {_last_message_line(message)}",
             )
 
         extracted = any(entry != inner_tar for entry in output_dir.iterdir())
@@ -925,6 +1180,13 @@ def run_sevenzip_extraction(seven_zip_path, archive_path, output_dir, threads=1)
     elif archive_path.name.lower().endswith(".tar"):
         if not _tar_is_complete(archive_path, output_dir):
             return False, None, returncode, _tar_failure_reason("tar")
+        if _is_archive_failure(returncode, message):
+            return (
+                False,
+                None,
+                returncode,
+                f"7-Zip could not extract it. Details: {_last_message_line(message)}",
+            )
 
         extracted = any(output_dir.iterdir()) or not _tar_has_members(archive_path)
     elif archive_path.name.lower().endswith(".zip"):
@@ -945,6 +1207,13 @@ def run_sevenzip_extraction(seven_zip_path, archive_path, output_dir, threads=1)
 
             if state == "damaged":
                 return False, None, returncode, reason
+            if _is_archive_failure(returncode, message):
+                return (
+                    False,
+                    None,
+                    returncode,
+                    f"7-Zip could not extract it. Details: {_last_message_line(message)}",
+                )
 
             if not any(codes):
                 return True, None, 0, messages
@@ -1099,7 +1368,7 @@ def unique_name(file_path):
             candidate = _unique_name_candidate(p, counter)
             cand_key = _path_key(candidate)
 
-            if not candidate.exists() and cand_key not in _reserved_paths:
+            if not os.path.lexists(candidate) and cand_key not in _reserved_paths:
                 _reserved_paths.add(cand_key)
                 return candidate
 
@@ -1109,56 +1378,60 @@ def unique_name(file_path):
 def record_failure(source, partial, reason):
     source = Path(source)
     failed_dir = source.parent / "Failed-Extracts"
+    errors = []
+    quarantined = False
+    log_name = "extraction-errors.log"
 
     try:
         failed_dir.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
-        logger.warning("Could not create %s: %s", failed_dir, exc)
-        return
+        error = f"Could not create {failed_dir}: {exc}"
+        logger.warning(error)
+        return {"quarantined": False, "errors": [error]}
 
-    if source.exists():
-        try:
-            move(str(source), str(unique_name(failed_dir / source.name)))
-        except OSError as exc:
-            logger.warning("Could not move %s to %s: %s", source, failed_dir, exc)
-
-    partials = partial if isinstance(partial, (list, tuple)) else [partial]
-
-    for path in partials:
-        if not path:
-            continue
-
-        path = Path(path)
-
+    def quarantine(path, preferred_name):
+        nonlocal quarantined
+        if not os.path.lexists(path):
+            return
         try:
             empty = path.is_dir() and not any(path.iterdir())
         except OSError:
             empty = False
-
-        if not path.exists():
-            continue
-
         if empty:
             try:
                 path.rmdir()
             except OSError:
                 pass
-            continue
-
+            return
+        name = (
+            f"{preferred_name}.files" if preferred_name == log_name else preferred_name
+        )
         try:
-            move(str(path), str(unique_name(failed_dir / path.name)))
+            move(str(path), str(unique_name(failed_dir / name)))
+            quarantined = True
         except OSError as exc:
-            logger.warning("Could not move %s to %s: %s", path, failed_dir, exc)
+            error = f"Could not move {path} to {failed_dir}: {exc}"
+            logger.warning(error)
+            errors.append(error)
+
+    quarantine(source, source.name)
+
+    partials = partial if isinstance(partial, (list, tuple)) else [partial]
+    for path in partials:
+        if not path:
+            continue
+        quarantine(Path(path), Path(path).name)
 
     timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-
     try:
-        with (failed_dir / "extraction-errors.log").open(
-            "a", encoding="utf-8"
-        ) as log_file:
+        with (failed_dir / log_name).open("a", encoding="utf-8") as log_file:
             log_file.write(f"[{timestamp}]\nFile: {source.name}\nReason: {reason}\n\n")
     except OSError as exc:
-        logger.warning("Could not write the failure log in %s: %s", failed_dir, exc)
+        error = f"Could not write the failure log in {failed_dir}: {exc}"
+        logger.warning(error)
+        errors.append(error)
+
+    return {"quarantined": quarantined, "errors": errors}
 
 
 def existing_empty_directories(directory, excluded=excluded_directories):

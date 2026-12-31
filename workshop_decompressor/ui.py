@@ -174,7 +174,7 @@ def _summary_panel(title, rows, failures, warnings):
     _add_outcome_rows(table, "Warning", warnings, "warning")
     _add_outcome_rows(table, "Failed", failures, "error")
 
-    if failures:
+    if any(isinstance(item, dict) and item.get("quarantined") for item in failures):
         table.add_row(
             Text("Failed-Extracts", style="table.label"),
             Text(

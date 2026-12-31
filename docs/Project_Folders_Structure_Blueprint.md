@@ -157,7 +157,7 @@ Application module roles:
 
 - `pyproject.toml` and `uv.lock` define Python dependencies.
 - `main.py` is the PyInstaller entry script; `docs/BUILD.md` and `.github/workflows/build.yml` hold the current commands.
-- `build_commit.txt` and `build_tools.txt` are generated at the repository root during builds and ignored by Git.
+- `build_commit.txt`, `build_tools.txt`, and `build_date.txt` are generated at the repository root during builds and ignored by Git; `build_date.txt` supplies the UTC timestamp shown in Build Info.
 - CI writes built executables to `dist/`; local PyInstaller state goes in `build/` and `dist/`.
 - Rust builds from the root go to `target/`; standalone fastgmad builds go to `third_party/fastgmad/target/`.
 - Bundled release outputs are copied into `resources/bin/<OS>` as a pair with licenses and embedded at `resources/bin/<OS>` in the one-file executable.

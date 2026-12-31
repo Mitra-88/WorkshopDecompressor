@@ -23,6 +23,6 @@ VSVersionInfo(
         StringStruct(u'ProductName', u'WorkshopDecompressor'),
         StringStruct(u'ProductVersion', u'3.0.0.0')])
       ]), 
-    VarFileInfo([VarStruct(u'Translation', [0, 1200, 1033, 1252])])
+    VarFileInfo([VarStruct(u'Translation', [1033, 1200])])
   ]
 )

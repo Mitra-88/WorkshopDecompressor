@@ -665,6 +665,105 @@ class RegressionConcurrencyTests(unittest.TestCase):
             )
         cancel.assert_called_once()
 
+    def test_process_parallel_interrupt_during_submission_cancels_children(self):
+        plan = utils.StagePlan([], [Path("a.gma")], 1)
+        shutdowns = []
+
+        class FakeExecutor:
+            def __init__(self, max_workers):
+                self.max_workers = max_workers
+
+            def submit(self, *args, **kwargs):
+                raise KeyboardInterrupt
+
+            def shutdown(self, **kwargs):
+                shutdowns.append(kwargs)
+
+        with (
+            mock.patch.object(
+                extract_addons, "ThreadPoolExecutor", return_value=FakeExecutor(1)
+            ),
+            mock.patch.object(extract_addons, "cancel_running_processes") as cancel,
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            extract_addons._process_parallel(
+                plan,
+                "gma",
+                "Extracting",
+                lambda file, tool: None,
+                "fastgmad",
+                extract_addons._null_stage,
+                "GMA",
+            )
+        cancel.assert_called_once()
+        self.assertIn({"wait": False, "cancel_futures": True}, shutdowns)
+        self.assertNotIn({"wait": True}, shutdowns)
+
+    def test_archive_parallel_interrupt_during_submission_cancels_children(self):
+        plan = utils.StagePlan([], [Path("a.zip")], 1)
+        shutdowns = []
+
+        class FakeExecutor:
+            def __init__(self, max_workers):
+                self.max_workers = max_workers
+
+            def submit(self, *args, **kwargs):
+                raise KeyboardInterrupt
+
+            def shutdown(self, **kwargs):
+                shutdowns.append(kwargs)
+
+        with (
+            mock.patch.object(
+                extract_archives,
+                "ThreadPoolExecutor",
+                return_value=FakeExecutor(1),
+            ),
+            mock.patch.object(extract_archives, "cancel_running_processes") as cancel,
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            extract_archives._process_parallel_archives(
+                plan,
+                "archive",
+                "Extracting",
+                lambda *args: None,
+                Path("Leftover"),
+                "7zz",
+                extract_archives._null_stage,
+            )
+        cancel.assert_called_once()
+        self.assertIn({"wait": False, "cancel_futures": True}, shutdowns)
+        self.assertNotIn({"wait": True}, shutdowns)
+
+    def test_cancel_running_processes_escalates_to_kill(self):
+        class StuckProcess:
+            def __init__(self):
+                self.terminated = False
+                self.killed = False
+
+            def poll(self):
+                return None if not self.killed else 1
+
+            def terminate(self):
+                self.terminated = True
+
+            def wait(self, timeout=None):
+                raise subprocess.TimeoutExpired("stuck", timeout)
+
+            def kill(self):
+                self.killed = True
+
+        process = StuckProcess()
+        with utils._active_processes_lock:
+            utils._active_processes.add(process)
+        try:
+            utils.cancel_running_processes()
+        finally:
+            with utils._active_processes_lock:
+                utils._active_processes.discard(process)
+        self.assertTrue(process.terminated)
+        self.assertTrue(process.killed)
+
 
 if __name__ == "__main__":
     unittest.main()

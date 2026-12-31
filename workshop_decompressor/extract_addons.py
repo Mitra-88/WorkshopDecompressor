@@ -11,8 +11,10 @@ from subprocess import DEVNULL, TimeoutExpired
 from time import time
 
 from . import ui
-from .get_executable import ensure_executable_paths
+from .get_executable import _SMOKE_TEST_TIMEOUT, ensure_executable_paths
 from .utils import (
+    _path_is_within,
+    _path_key,
     available_cpus,
     cancel_running_processes,
     cpu_budget,
@@ -25,6 +27,7 @@ from .utils import (
     record_failure,
     remove_empty_directories,
     reset_cancel,
+    reset_unique_names,
     run_sevenzip_extraction,
     sevenzip_warning_text,
     strict_enabled,
@@ -73,16 +76,24 @@ def _log_extraction_failure(outcome):
         logger.error("Could not extract %s (code %s). %s", name, code, reason)
 
 
-def find_files_with_extension(extension, start_dir="."):
+def find_files_with_extension(extension, start_dir=".", skip_paths=()):
     files = []
+    skip_keys = {_path_key(path) for path in skip_paths}
 
     for root, dirnames, filenames in Path(start_dir).walk():
-        dirnames[:] = [d for d in dirnames if not is_excluded_directory(d)]
-        files.extend(
-            root / filename
-            for filename in filenames
-            if filename.lower().endswith(extension)
-        )
+        dirnames[:] = [
+            d
+            for d in dirnames
+            if not d.startswith(".")
+            and not is_excluded_directory(d)
+            and not _path_is_within(root / d, skip_keys)
+        ]
+        for filename in filenames:
+            if filename.startswith(".") or not filename.lower().endswith(extension):
+                continue
+            path = root / filename
+            if path.is_file() and not _path_is_within(path, skip_keys):
+                files.append(path)
 
     return files
 
@@ -95,14 +106,17 @@ def _is_gma_file(path):
         return False
 
 
-def add_extension_to_files_without_format(start_dir=".", failures=None):
+def add_extension_to_files_without_format(start_dir=".", failures=None, skip_paths=()):
     renamed = 0
+    skip_keys = {_path_key(path) for path in skip_paths}
 
     for root, dirnames, filenames in Path(start_dir).walk():
         dirnames[:] = [
             d
             for d in dirnames
-            if not d.startswith(".") and not is_excluded_directory(d)
+            if not d.startswith(".")
+            and not is_excluded_directory(d)
+            and not _path_is_within(root / d, skip_keys)
         ]
 
         for filename in filenames:
@@ -115,6 +129,8 @@ def add_extension_to_files_without_format(start_dir=".", failures=None):
                 continue
 
             src = root / filename
+            if _path_is_within(src, skip_keys):
+                continue
             if not src.is_file() or not _is_gma_file(src):
                 continue
 
@@ -177,7 +193,7 @@ def _summary_warning(summary):
     )
 
 
-_STRICT_PROBE_TIMEOUT = 10
+_STRICT_PROBE_TIMEOUT = _SMOKE_TEST_TIMEOUT
 _strict_probe_cache = {}
 _strict_probe_lock = threading.Lock()
 
@@ -211,9 +227,12 @@ def _fastgmad_reason(stderr, returncode):
     if not lines:
         return f"it exited with code {returncode}"
 
-    first = next((line for line in lines if line.startswith("E")), None)
-    if first is None:
-        first = next((line for line in lines if line.startswith("W")), lines[0].strip())
+    errors = [line for line in lines if line.startswith("E")]
+    first = (
+        errors[-1]
+        if errors
+        else next((line for line in lines if line.startswith("W")), lines[0].strip())
+    )
 
     if len(first) > 1 and first[0] in ("E", "W"):
         first = first[1:]
@@ -436,43 +455,46 @@ def _process_parallel(
             try:
                 futures = {executor.submit(worker, *args): args[0] for args in tasks}
 
-                try:
-                    for future in as_completed(futures):
-                        source = futures[future]
+                for future in as_completed(futures):
+                    source = futures[future]
 
-                        try:
-                            outcome = future.result()
-                        except Exception as exc:  # noqa: BLE001
-                            outcome = _outcome(
-                                Path(source),
-                                False,
-                                error=f"Unexpected problem while extracting: {exc}",
-                            )
-                            logger.debug(
-                                "%s extraction exception: %s", debug_label, exc
-                            )
+                    try:
+                        outcome = future.result()
+                    except Exception as exc:  # noqa: BLE001
+                        outcome = _outcome(
+                            Path(source),
+                            False,
+                            error=f"Unexpected problem while extracting: {exc}",
+                        )
+                        logger.debug("%s extraction exception: %s", debug_label, exc)
 
-                        processed += 1
+                    processed += 1
 
-                        if not outcome["success"]:
-                            failures.append(outcome)
-                            _log_extraction_failure(outcome)
-                            record_failure(
-                                outcome["file"],
-                                outcome.get("partial"),
-                                outcome.get("error") or "Unknown cause.",
+                    if not outcome["success"]:
+                        info = record_failure(
+                            outcome["file"],
+                            outcome.get("partial"),
+                            outcome.get("error") or "Unknown cause.",
+                        )
+                        outcome["quarantined"] = info["quarantined"]
+                        if info["errors"]:
+                            outcome["error"] = (
+                                f"{outcome.get('error') or 'Unknown cause.'} "
+                                f"Cleanup problems: {'; '.join(info['errors'])}"
                             )
-                        elif outcome.get("warning"):
-                            warnings.append(
-                                {"file": Path(source), "message": outcome["warning"]}
-                            )
+                        failures.append(outcome)
+                        _log_extraction_failure(outcome)
+                    elif outcome.get("warning"):
+                        warnings.append(
+                            {"file": Path(source), "message": outcome["warning"]}
+                        )
 
-                        advance()
-                except KeyboardInterrupt:
-                    aborted = True
-                    cancel_running_processes()
-                    executor.shutdown(wait=False, cancel_futures=True)
-                    raise
+                    advance()
+            except KeyboardInterrupt:
+                aborted = True
+                cancel_running_processes()
+                executor.shutdown(wait=False, cancel_futures=True)
+                raise
             finally:
                 if not aborted:
                     executor.shutdown(wait=True)
@@ -489,6 +511,7 @@ def run_addon_extraction(exec_paths, progress_factory=None):
 
     start_time = time()
     reset_cancel()
+    reset_unique_names()
     capacity = available_cpus()
     budget = cpu_budget(capacity)
     logger.debug(
@@ -541,15 +564,23 @@ def run_addon_extraction(exec_paths, progress_factory=None):
     else:
         logger.info("Found 0 .bin files, skipping extraction")
 
+    failed_partials = [
+        Path(outcome["partial"])
+        for outcome in bin_failures
+        if outcome.get("partial") and os.path.lexists(outcome["partial"])
+    ]
+
     logger.info("[4/6] Fixing missing extensions...")
     rename_failures = []
-    renamed_count = add_extension_to_files_without_format(failures=rename_failures)
+    renamed_count = add_extension_to_files_without_format(
+        failures=rename_failures, skip_paths=failed_partials
+    )
 
     if renamed_count:
         logger.info("Fixed %s", plural(renamed_count, "file"))
 
     logger.info("[5/6] Scanning and extracting .gma files...")
-    gma_files = find_files_with_extension(".gma")
+    gma_files = find_files_with_extension(".gma", skip_paths=failed_partials)
 
     gma_processed = 0
     gma_failures = []

@@ -90,7 +90,7 @@ jobs:
         run: python scripts/freeze_tool_versions.py
 
       - name: Build with PyInstaller
-        run: pyinstaller --noconfirm --onefile --console --icon "assets/icon/WorkshopDecompressor.ico" --name "WorkshopDecompressor" --clean --optimize "2" --version-file "version.txt" --add-data "build_commit.txt;." --add-data "build_tools.txt;." --add-data "resources/bin/Windows;resources/bin/Windows"  --paths . "main.py"
+        run: pyinstaller --noconfirm --onefile --console --icon "assets/icon/WorkshopDecompressor.ico" --name "WorkshopDecompressor" --clean --optimize "2" --version-file "version.txt" --add-data "build_commit.txt;." --add-data "build_tools.txt;." --add-data "build_date.txt;." --add-data "resources/bin/Windows;resources/bin/Windows"  --paths . "main.py"
 
       - name: Upload artifact
         uses: actions/upload-artifact@v7
@@ -147,7 +147,7 @@ jobs:
 
       - name: Build with PyInstaller
         run: |
-          pyinstaller --noconfirm --onefile --console --strip --name "WorkshopDecompressor" --clean --optimize "2" --add-data "build_commit.txt:." --add-data "build_tools.txt:." --add-data "resources/bin/Linux:resources/bin/Linux"  --paths . "main.py"
+          pyinstaller --noconfirm --onefile --console --strip --name "WorkshopDecompressor" --clean --optimize "2" --add-data "build_commit.txt:." --add-data "build_tools.txt:." --add-data "build_date.txt:." --add-data "resources/bin/Linux:resources/bin/Linux"  --paths . "main.py"
 
       - name: Upload artifact
         uses: actions/upload-artifact@v7
@@ -205,7 +205,7 @@ jobs:
 
       - name: Build with PyInstaller
         run: |
-          pyinstaller --noconfirm --onefile --console --strip --name "WorkshopDecompressor" --clean --optimize "2" --add-data "build_commit.txt:." --add-data "build_tools.txt:." --add-data "resources/bin/Darwin:resources/bin/Darwin"  --paths . "main.py"
+          pyinstaller --noconfirm --onefile --console --strip --name "WorkshopDecompressor" --clean --optimize "2" --add-data "build_commit.txt:." --add-data "build_tools.txt:." --add-data "build_date.txt:." --add-data "resources/bin/Darwin:resources/bin/Darwin"  --paths . "main.py"
 
       - name: Upload artifact
         uses: actions/upload-artifact@v7

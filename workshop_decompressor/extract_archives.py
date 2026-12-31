@@ -8,6 +8,7 @@ from time import time
 from . import ui
 from .get_executable import ensure_executable_paths
 from .utils import (
+    _check_cancelled,
     _path_key,
     archive_thread_cap,
     available_cpus,
@@ -22,6 +23,7 @@ from .utils import (
     record_failure,
     remove_empty_directories,
     reset_cancel,
+    reset_unique_names,
     run_sevenzip_extraction,
     sevenzip_warning_text,
     strict_enabled,
@@ -103,6 +105,7 @@ def extract_archive(archive_path, leftover_dir, seven_zip_path, threads=1):
         ok, kind, _returncode, message = run_sevenzip_extraction(
             seven_zip_path, archive_path, output_dir, threads
         )
+        _check_cancelled()
 
         if not ok:
             raise RuntimeError(message)
@@ -118,6 +121,7 @@ def extract_archive(archive_path, leftover_dir, seven_zip_path, threads=1):
             logger.warning("Extracted %s. %s", archive_path.name, warning)
 
         dest = unique_name(leftover_dir / archive_path.name)
+        _check_cancelled()
         move(archive_path, dest)
 
         return {
@@ -177,48 +181,53 @@ def _process_parallel_archives(
             try:
                 futures = {executor.submit(worker, *args): args[0] for args in tasks}
 
-                try:
-                    for future in as_completed(futures):
-                        source = futures[future]
+                for future in as_completed(futures):
+                    source = futures[future]
 
-                        try:
-                            outcome = future.result()
-                        except Exception as exc:  # noqa: BLE001
-                            outcome = {
-                                "file": Path(source),
-                                "success": False,
-                                "error": f"Unexpected problem: {exc}",
-                            }
-                            logger.debug("Archive extraction exception: %s", exc)
+                    try:
+                        outcome = future.result()
+                    except Exception as exc:  # noqa: BLE001
+                        outcome = {
+                            "file": Path(source),
+                            "success": False,
+                            "error": f"Unexpected problem: {exc}",
+                        }
+                        logger.debug("Archive extraction exception: %s", exc)
 
-                        processed += 1
+                    processed += 1
 
-                        if not outcome["success"]:
-                            failures.append(outcome)
-                            _log_archive_failure(outcome)
-                            record_failure(
-                                outcome["file"],
-                                outcome.get("partial"),
-                                outcome.get("error") or "Unknown cause.",
+                    if not outcome["success"]:
+                        info = record_failure(
+                            outcome["file"],
+                            outcome.get("partial"),
+                            outcome.get("error") or "Unknown cause.",
+                        )
+                        outcome["quarantined"] = info["quarantined"]
+                        if info["errors"]:
+                            outcome["error"] = (
+                                f"{outcome.get('error') or 'Unknown cause.'} "
+                                f"Cleanup problems: {'; '.join(info['errors'])}"
                             )
-                        else:
-                            output = outcome.get("output")
-                            if output is not None:
-                                outputs.append(output)
-                            if outcome.get("warning"):
-                                warnings.append(
-                                    {
-                                        "file": Path(source),
-                                        "message": outcome["warning"],
-                                    }
-                                )
+                        failures.append(outcome)
+                        _log_archive_failure(outcome)
+                    else:
+                        output = outcome.get("output")
+                        if output is not None:
+                            outputs.append(output)
+                        if outcome.get("warning"):
+                            warnings.append(
+                                {
+                                    "file": Path(source),
+                                    "message": outcome["warning"],
+                                }
+                            )
 
-                        advance()
-                except KeyboardInterrupt:
-                    aborted = True
-                    cancel_running_processes()
-                    executor.shutdown(wait=False, cancel_futures=True)
-                    raise
+                    advance()
+            except KeyboardInterrupt:
+                aborted = True
+                cancel_running_processes()
+                executor.shutdown(wait=False, cancel_futures=True)
+                raise
             finally:
                 if not aborted:
                     executor.shutdown(wait=True)
@@ -230,6 +239,7 @@ def run_archive_extraction(progress_factory=None, seven_zip_path=None):
     progress_factory = progress_factory or _null_stage
 
     logger.info("[1/3] Scanning for archives...")
+    reset_unique_names()
     archives = find_archives()
 
     if not archives:
@@ -339,7 +349,7 @@ def main():
     else:
         logger.info("File-in-use warning already acknowledged for this session.")
 
-    exec_paths = ensure_executable_paths()
+    exec_paths = ensure_executable_paths(names=("7z",))
     summary = run_archive_extraction(ui.stage_progress, exec_paths["7z"])
 
     ui.render_archive_summary(summary)
