@@ -5,6 +5,7 @@
 
 # C extensions
 *.so
+!resources/bin/**/7z.so
 
 # Distribution / packaging
 .Python
