@@ -504,7 +504,9 @@ class SafeExtractionTests(unittest.TestCase):
         self.assertFalse((self.tmp / "Leftover" / "BadLegacy.bin").exists())
         self.assertEqual(summary["failed"], 1)
         self.assertEqual(summary["succeeded"], 0)
-        self.assertEqual(Path(summary["failures"][0]["file"]).resolve(), source)
+        self.assertEqual(
+            Path(summary["failures"][0]["file"]).resolve(), source.resolve()
+        )
 
     def test_bin_with_bin_suffix_in_stem_is_extracted(self):
         source = self.tmp / "Double.bin.bin"
