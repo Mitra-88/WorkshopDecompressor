@@ -43,11 +43,8 @@ logger = logging.getLogger("workshop.addons")
 MAX_WORKERS = 16
 
 ADDON_WARNING_LINES = (
-    "Please close ALL programs using:",
-    "- .gma addon files",
-    "- .bin files",
-    "If these files are in use, errors may occur.",
-    "These errors are NOT handled by this program.",
+    "Close any program using your .gma or .bin files before continuing.",
+    "Open files can cause extraction errors that this program cannot handle.",
 )
 
 _warning_confirmed = False

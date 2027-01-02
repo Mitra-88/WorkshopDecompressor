@@ -44,6 +44,22 @@ class NoColorTests(unittest.TestCase):
     def test_app_console_respects_no_color(self):
         self.assertIs(ui.console.no_color, os.environ.get("NO_COLOR", "") != "")
 
+    def test_unicode_tool_status_uses_symbols(self):
+        with (
+            mock.patch.object(ui, "_unicode_output", return_value=True),
+            ui.console.capture() as capture,
+        ):
+            ui.render_tool_status(
+                [
+                    {"name": "7z", "path": "x", "found": True},
+                    {"name": "fastgmad", "path": "y", "found": False},
+                ]
+            )
+
+        output = capture.get()
+        self.assertIn("✓ Found", output)
+        self.assertIn("✗ Missing", output)
+
     def test_ui_glyphs_are_ascii_safe_on_cp1252(self):
         project_root = Path(__file__).resolve().parents[1]
         env = os.environ.copy()

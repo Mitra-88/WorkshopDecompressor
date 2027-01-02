@@ -21,16 +21,16 @@ def _menu_items():
     strict_state = "on" if utils.strict_enabled() else "off"
 
     return (
-        ("1", "Extract Addons", "Extract GMA and BIN addon files"),
-        ("2", "Extract Archives", "Extract ZIP, RAR, 7Z, TAR files"),
-        ("3", "Help", "Show help menu"),
-        ("4", "Build Info", "Show system and build info"),
+        ("1", "Extract Addons", "Unpack GMA and BIN addon files"),
+        ("2", "Extract Archives", "Unpack ZIP, RAR, and 7Z archives"),
+        ("3", "Help", "Show usage guide and tips"),
+        ("4", "Build Info", "Show version and system details"),
         (
             "5",
             "Strict Mode",
             f"Treat warnings as failures (currently {strict_state})",
         ),
-        ("6", "Exit", "Close program"),
+        ("6", "Exit", "Close the program"),
     )
 
 
@@ -59,7 +59,7 @@ def handle_choice(choice):
             state = "on" if utils.strict_mode else "off"
             ui.render_message(f"Strict mode is now {state}.", "success")
         case "6":
-            ui.render_message("Exiting... Goodbye!", "success")
+            ui.render_message("Goodbye.", "success")
             sys.exit(0)
 
     ui.pause()
@@ -101,11 +101,11 @@ def main():
 
     except KeyboardInterrupt:
         ui.render_spacer()
-        ui.render_message("Force quitting...", "error")
+        ui.render_message("Cancelled.", "warning")
         sys.exit(130)
     except EOFError:
         ui.render_spacer()
-        ui.render_message("Force quitting...", "error")
+        ui.render_message("Input closed. Exiting.", "warning")
         sys.exit(1)
 
 

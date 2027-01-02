@@ -5,8 +5,10 @@ import sys
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
+from textwrap import fill
 
-from rich.console import Console
+from rich import box
+from rich.console import Console, Group
 from rich.logging import RichHandler
 from rich.panel import Panel
 from rich.progress import (
@@ -29,33 +31,39 @@ from .utils import env_flag
 
 THEME = Theme(
     {
-        "app.title": "cyan",
+        "app.title": "bold cyan",
         "app.border": "cyan",
+        "section.title": "bold cyan",
+        "panel.title": "bold cyan",
+        "panel.success": "bold green",
+        "panel.warning": "bold yellow",
+        "panel.error": "bold red",
+        "panel.muted": "bold grey58",
         "muted": "grey58",
         "success": "green",
         "warning": "yellow",
         "error": "red",
         "info": "cyan",
-        "prompt": "yellow",
-        "table.header": "cyan",
+        "prompt": "bold yellow",
+        "table.header": "bold cyan",
         "table.label": "cyan",
-        "table.value": "white",
-        "menu.label": "white",
-        "ok": "green",
-        "missing": "red",
-        "progress.bin": "blue",
+        "menu.key": "bold cyan",
+        "menu.label": "bold",
+        "menu.description": "grey58",
+        "ok": "bold green",
+        "missing": "bold red",
+        "progress.bin": "magenta",
         "progress.gma": "green",
         "progress.archive": "cyan",
         "log.time": "grey58",
         "log.info": "cyan",
         "log.warning": "yellow",
-        "log.error": "red",
+        "log.error": "bold red",
         "log.debug": "grey58",
-        "log.message": "white",
     }
 )
 
-console = Console(theme=THEME)
+console = Console(theme=THEME, emoji=False, highlight=False)
 
 _PROGRESS_STYLES = {
     "bin": "progress.bin",
@@ -72,17 +80,34 @@ _LOG_STYLES = {
 }
 
 
+def _unicode_output():
+    encoding = (console.encoding or "utf-8").replace("-", "").replace("_", "").lower()
+    return encoding.startswith("utf8")
+
+
+def _glyph(unicode_text, ascii_text):
+    return unicode_text if _unicode_output() else ascii_text
+
+
+def _box():
+    return box.ROUNDED if _unicode_output() else box.ASCII
+
+
+def _table_box():
+    return box.SIMPLE_HEAD if _unicode_output() else box.ASCII
+
+
 class CleanRichHandler(RichHandler):
     def emit(self, record):
         try:
             timestamp = datetime.fromtimestamp(record.created).strftime("%H:%M:%S")
-            level_style = _LOG_STYLES.get(record.levelname, "log.message")
+            level_style = _LOG_STYLES.get(record.levelname, "log.info")
 
             line = Text()
-            line.append(f"[{timestamp} ", style="log.time")
-            line.append(record.levelname, style=level_style)
-            line.append("]: ", style="log.time")
-            line.append(record.getMessage(), style="log.message")
+            line.append(f"{timestamp}  ", style="log.time")
+            line.append(f"{record.levelname:<8}", style=level_style)
+            line.append("  ")
+            line.append(record.getMessage())
 
             self.console.print(line)
         except Exception:  # noqa: BLE001
@@ -116,96 +141,147 @@ def render_spacer():
     console.print()
 
 
-def render_message(message, style="white"):
+def render_message(message, style=None):
     console.print(Text(message, style=style))
 
 
 def render_rule(title):
-    console.rule(Text(title, style="info"))
+    console.rule(
+        Text(title.upper(), style="section.title"),
+        characters=_glyph("─", "-"),
+        style="app.border",
+        align="left",
+    )
 
 
-def _panel_title(text, style="app.title"):
+def _panel_title(text, style="panel.title"):
     return Text(text, style=style)
 
 
+def _panel(
+    renderable,
+    title=None,
+    *,
+    border_style="app.border",
+    title_style="panel.title",
+    subtitle=None,
+    padding=(1, 2),
+):
+    return Panel(
+        renderable,
+        title=_panel_title(title, style=title_style) if title else None,
+        title_align="left",
+        subtitle=Text(subtitle, style="muted") if subtitle else None,
+        subtitle_align="left",
+        border_style=border_style,
+        box=_box(),
+        expand=False,
+        padding=padding,
+    )
+
+
 def _key_value_table(rows):
-    table = Table(show_header=False, box=None, padding=(0, 1))
+    table = Table(show_header=False, box=None, padding=(0, 1), pad_edge=False)
     table.add_column(style="table.label", no_wrap=True)
-    table.add_column(style="table.value")
+    table.add_column(overflow="fold", max_width=50)
 
     for label, value in rows:
         table.add_row(
-            Text(label, style="table.label"),
-            Text(str(value), style="table.value"),
+            Text(str(label), style="table.label"),
+            Text(str(value)),
         )
 
     return table
 
 
-def _add_outcome_rows(table, label, items, style):
-    for item in items:
-        table.add_row(
-            Text(f"{label}: {item['file'].name}", style=style),
-            Text(item.get("message") or item.get("error") or "Unknown cause."),
-        )
-
-
 def _summary_panel(title, rows, failures, warnings):
-    border_style = "success"
-    panel_title = title
-
     if failures:
         border_style = "error"
+        title_style = "panel.error"
         panel_title = "COMPLETED WITH FAILURES"
     elif warnings:
         border_style = "warning"
+        title_style = "panel.warning"
         panel_title = "COMPLETED WITH WARNINGS"
+    else:
+        border_style = "success"
+        title_style = "panel.success"
+        panel_title = title
 
     table = _key_value_table(rows)
     table.add_row(
         Text("Warnings", style="table.label"),
-        Text(str(len(warnings)), style="warning" if warnings else None),
+        Text(str(len(warnings)), style="warning" if warnings else "muted"),
     )
     table.add_row(
         Text("Failures", style="table.label"),
-        Text(str(len(failures)), style="error" if failures else None),
+        Text(str(len(failures)), style="error" if failures else "muted"),
     )
 
-    _add_outcome_rows(table, "Warning", warnings, "warning")
-    _add_outcome_rows(table, "Failed", failures, "error")
+    sections = [table]
+    if warnings or failures:
+        sections.append(Text())
+        details = Table(show_header=False, box=None, padding=(0, 1), pad_edge=False)
+        details.add_column(overflow="fold", max_width=32)
+        details.add_column(overflow="fold", max_width=60)
+
+        for item in warnings:
+            label = Text()
+            label.append(f"{_glyph('!', '!')} Warning  ", style="warning")
+            label.append(item["file"].name, style="bold")
+            details.add_row(label, Text(item.get("message") or "Unknown cause."))
+
+        for item in failures:
+            label = Text()
+            label.append(f"{_glyph('✗', 'X')} Failed  ", style="error")
+            label.append(item["file"].name, style="bold")
+            details.add_row(
+                label,
+                Text(item.get("message") or item.get("error") or "Unknown cause."),
+            )
+
+        sections.append(details)
 
     if any(isinstance(item, dict) and item.get("quarantined") for item in failures):
-        table.add_row(
-            Text("Failed-Extracts", style="table.label"),
-            Text(
-                "Failed files and their partial output were moved to 'Failed-Extracts' "
-                "beside each source. A log there records the reason and the time.",
-                style="muted",
+        sections.append(Text())
+        note = Text()
+        note.append("Failed-Extracts  ", style="table.label")
+        note.append(
+            fill(
+                "Failed files and partial output were moved to 'Failed-Extracts' "
+                "beside each source. The log there records the reason and time.",
+                width=54,
+                subsequent_indent=" " * 17,
             ),
+            style="muted",
         )
+        sections.append(note)
 
+    content = sections[0] if len(sections) == 1 else Group(*sections)
     console.print(
-        Panel(
-            table,
-            title=_panel_title(panel_title, style=border_style),
+        _panel(
+            content,
+            title=panel_title,
             border_style=border_style,
-            expand=False,
+            title_style=title_style,
         )
     )
 
 
 def render_banner(app_version):
     text = Text()
-    text.append("Workshop Decompressor ", style="app.title")
+    text.append("Workshop Decompressor", style="app.title")
+    text.append("  ")
     text.append(app_version, style="muted")
     text.append("\nGarry's Mod addon and archive extractor", style="muted")
 
-    console.print(Panel.fit(text, border_style="app.border"))
+    console.print(_panel(text))
 
 
 def render_update_notice(tag, url):
     text = Text()
-    text.append("Update available: ", style="info")
+    text.append(f"{_glyph('↑', '!')} ", style="warning")
+    text.append("Update available: ", style="warning")
     text.append(tag, style="ok")
     text.append("  ")
     text.append(url, style=f"link {url}")
@@ -215,127 +291,154 @@ def render_update_notice(tag, url):
 
 def render_build_info(info):
     console.print(
-        Panel(
+        _panel(
             _key_value_table(info.items()),
-            title=_panel_title("BUILD INFORMATION"),
-            border_style="app.border",
-            expand=False,
+            title="BUILD INFORMATION",
         )
     )
 
 
-def _render_item_panel(items, title):
-    table = Table(show_header=False, box=None, padding=(0, 1))
-    table.add_column(style="info", no_wrap=True)
-    table.add_column(style="menu.label")
-    table.add_column(style="muted")
+def _render_item_panel(items, title, subtitle=None):
+    table = Table(show_header=False, box=None, padding=(0, 1), pad_edge=False)
+    table.add_column(no_wrap=True)
+    table.add_column(no_wrap=True)
+    table.add_column(overflow="fold")
 
     for choice, label, description in items:
         table.add_row(
-            Text(f"[{choice}]", style="info"),
+            Text(f"[{choice}]", style="menu.key"),
             Text(label, style="menu.label"),
-            Text(description, style="muted"),
+            Text(description, style="menu.description"),
         )
 
-    console.print(
-        Panel(
-            table,
-            title=_panel_title(title),
-            border_style="app.border",
-            expand=False,
-        )
-    )
+    console.print(_panel(table, title=title, subtitle=subtitle))
 
 
 def render_menu(items):
-    _render_item_panel(items, "MAIN MENU")
+    hint = f"Type a number ({items[0][0]}-{items[-1][0]}) and press Enter"
+    _render_item_panel(items, "MAIN MENU", hint)
 
 
 def render_help():
-    help_text = Text()
-
-    help_text.append("Getting started\n", style="info")
-    help_text.append(
-        "Place this executable in your addon folder (e.g., steamapps/workshop/content/4000).\n"
-    )
-    help_text.append(
-        "It scans the current directory and all subdirectories automatically.\n\n"
-    )
-
-    help_text.append("Menu options\n", style="info")
-    help_text.append("[1] Extract Addons: ", style="menu.label")
-    help_text.append(
-        "processes .bin and .gma files into 'Extracted-Addons'. Successful originals move to 'Leftover'; failures move with their partial output to 'Failed-Extracts', with a log beside them.\n"
-    )
-    help_text.append("[2] Extract Archives: ", style="menu.label")
-    help_text.append(
-        "unpacks .zip, .rar, and .7z files into a folder named after each archive, with the same 'Leftover' and 'Failed-Extracts' handling.\n"
-    )
-    help_text.append("[3] Help: ", style="menu.label")
-    help_text.append("shows this guide.\n")
-    help_text.append("[4] Build Info: ", style="menu.label")
-    help_text.append(
-        "shows version, build date and system details, useful for bug reports.\n"
-    )
-    help_text.append("[5] Strict Mode: ", style="menu.label")
-    help_text.append(
-        "turns every extraction warning into a failure for this session, so cut-off archives and checksum mismatches are rejected instead of kept (off by default).\n"
-    )
-    help_text.append("[6] Exit: ", style="menu.label")
-    help_text.append("closes the program.\n\n")
-
-    help_text.append("Tips\n", style="info")
-    help_text.append("- Close any programs using these files before extracting.\n")
-    help_text.append(
-        "- If 7-Zip or fastgmad are missing, the tool will prompt for their paths.\n"
-    )
-    help_text.append("- Drag and drop a file into this window to enter its path.\n")
-    help_text.append(
-        "- A warning means the files were extracted but something needs a look; the summary says what happened.\n"
-    )
-    help_text.append(
-        "- Empty directories are cleaned up automatically after extraction."
-    )
-
-    console.print(
-        Panel(
-            help_text,
-            title=_panel_title("HELP GUIDE"),
-            border_style="app.border",
-            expand=False,
+    getting_started = Text(
+        fill(
+            "Place this program in your addon folder (for example, "
+            "steamapps/workshop/content/4000). It scans the current folder and its "
+            "subfolders automatically.",
+            width=64,
         )
     )
 
+    menu_table = Table(
+        show_header=True,
+        box=None,
+        header_style="table.header",
+        padding=(0, 1),
+        pad_edge=False,
+    )
+    menu_table.add_column("Key", no_wrap=True)
+    menu_table.add_column("Option", no_wrap=True)
+    menu_table.add_column("What it does", max_width=48, overflow="fold")
+
+    menu_rows = (
+        (
+            "[1]",
+            "Extract Addons",
+            (
+                "Unpack .bin and .gma files into Extracted-Addons. Originals move "
+                "to Leftover; failures and partial output move to Failed-Extracts "
+                "with a log."
+            ),
+        ),
+        (
+            "[2]",
+            "Extract Archives",
+            (
+                "Unpack .zip, .rar, and .7z archives into a folder named after "
+                "each archive, with the same Leftover and Failed-Extracts handling."
+            ),
+        ),
+        ("[3]", "Help", "Show this guide."),
+        (
+            "[4]",
+            "Build Info",
+            "Show version, build date, system, and tool details for bug reports.",
+        ),
+        (
+            "[5]",
+            "Strict Mode",
+            (
+                "Treat warnings as failures for this session, rejecting cut-off "
+                "archives and checksum mismatches. Off by default."
+            ),
+        ),
+        ("[6]", "Exit", "Close the program."),
+    )
+    for key, option, description in menu_rows:
+        menu_table.add_row(
+            Text(key, style="menu.key"),
+            Text(option, style="menu.label"),
+            Text(description),
+        )
+
+    sections = [
+        Text("Getting started", style="section.title"),
+        getting_started,
+        Text(),
+        Text("Menu options", style="section.title"),
+        menu_table,
+        Text(),
+        Text("Tips", style="section.title"),
+    ]
+
+    tips = (
+        "Close any program using these files before extracting.",
+        "If a required tool is missing, the program offers to download it or asks for its path.",
+        "Drag and drop a file into this window to enter its path.",
+        "An extraction with a warning is complete but needs a look; the summary explains what happened.",
+        "Empty directories are cleaned up automatically after extraction.",
+    )
+    bullet = _glyph("•", "-")
+    for tip in tips:
+        line = Text()
+        line.append(f"{bullet} ", style="info")
+        line.append(fill(tip, width=64, subsequent_indent="  "))
+        sections.append(line)
+
+    console.print(_panel(Group(*sections), title="HELP GUIDE"))
+
 
 def prompt_choice(choices):
+    first, last = choices[0], choices[-1]
     return Prompt.ask(
-        Text("Select an option", style="prompt"),
+        Text(f"Select an option ({first}-{last})", style="prompt"),
         choices=list(choices),
         show_choices=False,
     )
 
 
 def pause():
-    console.print(Text("Press ENTER to return to menu...", style="muted"))
+    console.print(Text("Press Enter to return to the menu...", style="muted"))
     input()
 
 
 def confirm_continue(title, lines, cancel_message="Operation cancelled."):
-    text = Text()
-    text.append(title, style="warning")
-    text.append("\n")
-
-    for line in lines:
-        text.append(line + "\n")
-
-    console.print(Panel(text, border_style="warning", expand=False))
+    body = Text("\n".join(lines))
+    console.print(
+        _panel(
+            body,
+            title=title.upper(),
+            border_style="warning",
+            title_style="panel.warning",
+        )
+    )
 
     response = Prompt.ask(
-        Text("Continue? (y/n)", style="prompt"),
+        Text("Continue?", style="prompt"),
         choices=["y", "n"],
-        show_choices=False,
+        default="n",
         case_sensitive=False,
-    )
+    ).lower()
 
     if response == "y":
         return True
@@ -345,22 +448,28 @@ def confirm_continue(title, lines, cancel_message="Operation cancelled."):
 
 
 def render_tool_status(rows):
-    table = Table(show_header=True, header_style="table.header", show_lines=False)
-    table.add_column("Tool", style="table.label", width=12)
-    table.add_column("Status", width=12)
-    table.add_column("Expected Location", style="table.value")
+    table = Table(
+        box=_table_box(),
+        show_header=True,
+        header_style="table.header",
+        show_edge=False,
+        pad_edge=False,
+        padding=(0, 2),
+    )
+    table.add_column("Tool", style="table.label", no_wrap=True)
+    table.add_column("Status", no_wrap=True)
+    table.add_column("Expected Location", overflow="fold")
 
     for row in rows:
-        status = (
-            Text("OK Found", style="ok")
-            if row.get("found")
-            else Text("X Missing", style="missing")
-        )
+        if row.get("found"):
+            status = Text(f"{_glyph('✓', 'OK')} Found", style="ok")
+        else:
+            status = Text(f"{_glyph('✗', 'X')} Missing", style="missing")
 
         table.add_row(
             Text(str(row.get("name")), style="table.label"),
             status,
-            Text(str(row.get("path")), style="table.value"),
+            Text(str(row.get("path"))),
         )
 
     console.print(table)
@@ -371,19 +480,21 @@ def render_missing_tools_panel(missing):
     text.append("The following tools were not found: ", style="warning")
     text.append(", ".join(missing), style="error")
     text.append("\n\nYou can either:\n")
-    text.append("1. Put the missing files into the expected folder shown above, OR\n")
-    text.append("2. Provide their absolute paths manually in the next step.\n")
+    text.append("  1. Put the missing files in the expected folder shown above.\n")
     text.append(
-        "Tip: You can drag and drop the file directly into this window.",
+        "  2. Download them when prompted, or provide their absolute paths.\n\n"
+    )
+    text.append(
+        "Tip: Drag and drop a file into this window to enter its path.",
         style="muted",
     )
 
     console.print(
-        Panel(
+        _panel(
             text,
-            title=_panel_title("TOOLS MISSING", style="error"),
+            title="TOOLS MISSING",
             border_style="error",
-            expand=False,
+            title_style="panel.error",
         )
     )
 
@@ -397,10 +508,12 @@ def render_cpu_requirement_panel(reasons):
         style="muted",
     )
 
+    bullet = _glyph("•", "-")
     for name, reason in reasons.items():
         line = Text()
-        line.append(f"  {name}: ", style="table.label")
-        line.append(reason, style="table.value")
+        line.append(f"{bullet} ", style="info")
+        line.append(f"{name}: ", style="table.label")
+        line.append(reason)
         text.append_text(line)
         text.append("\n")
 
@@ -412,11 +525,11 @@ def render_cpu_requirement_panel(reasons):
     text.append("If you have nothing to point at, press Ctrl+C to stop.", style="muted")
 
     console.print(
-        Panel(
+        _panel(
             text,
-            title=_panel_title("CPU REQUIREMENT", style="warning"),
+            title="CPU REQUIREMENT",
             border_style="warning",
-            expand=False,
+            title_style="panel.warning",
         )
     )
 
@@ -424,12 +537,16 @@ def render_cpu_requirement_panel(reasons):
 def render_tool_failure_panel(reasons):
     text = Text()
     text.append("These tools were found, but they could not start.\n\n")
+
+    bullet = _glyph("•", "-")
     for name, reason in reasons.items():
         line = Text()
-        line.append(f"  {name}: ", style="table.label")
-        line.append(reason, style="table.value")
+        line.append(f"{bullet} ", style="info")
+        line.append(f"{name}: ", style="table.label")
+        line.append(reason)
         text.append_text(line)
         text.append("\n")
+
     text.append(
         "\nCheck that each file is a working executable and that it is not blocked "
         "or still being scanned.\n"
@@ -438,11 +555,11 @@ def render_tool_failure_panel(reasons):
         "In the next step you can point the tool at another build.", style="muted"
     )
     console.print(
-        Panel(
+        _panel(
             text,
-            title=_panel_title("TOOL STARTUP FAILED", style="warning"),
+            title="TOOL STARTUP FAILED",
             border_style="warning",
-            expand=False,
+            title_style="panel.warning",
         )
     )
 
@@ -512,7 +629,10 @@ def prompt_absolute_paths(missing_names, validator=None):
 
         for name in missing_names:
             while True:
-                console.print(Text(name, style="info"))
+                header = Text()
+                header.append("Missing tool: ", style="muted")
+                header.append(name, style="info")
+                console.print(header)
 
                 raw_path = Prompt.ask(Text("Enter absolute path", style="prompt"))
                 clean_path = _clean_prompt_path(raw_path)
@@ -529,22 +649,24 @@ def prompt_absolute_paths(missing_names, validator=None):
                 break
 
         console.print(Text("Please confirm the provided paths:", style="info"))
-
+        confirm_table = Table(
+            show_header=False, box=None, padding=(0, 1), pad_edge=False
+        )
+        confirm_table.add_column(style="table.label", no_wrap=True)
+        confirm_table.add_column(overflow="fold", max_width=64)
         for name, path in answers.items():
-            line = Text()
-            line.append(f"  {name:10s} -> ", style="table.label")
-            line.append(path, style="table.value")
-            console.print(line)
+            confirm_table.add_row(Text(name, style="table.label"), Text(path))
+        console.print(confirm_table)
 
         response = Prompt.ask(
-            Text("Are these correct? (y/n)", style="prompt"),
+            Text("Are these correct?", style="prompt"),
             choices=["y", "n"],
             default="y",
             case_sensitive=False,
         ).lower()
 
         if response == "y":
-            render_message("Paths accepted!", "success")
+            render_message("Paths accepted.", "success")
             return answers
 
         render_message("Let's try again.", "warning")
@@ -555,9 +677,14 @@ def stage_progress(stage, description, total):
     style = _PROGRESS_STYLES.get(stage, "info")
 
     with Progress(
-        SpinnerColumn(),
+        SpinnerColumn(style=style),
         TextColumn("{task.description}", style=style),
-        BarColumn(bar_width=None, complete_style=style, finished_style=style),
+        BarColumn(
+            bar_width=None,
+            complete_style=style,
+            finished_style=style,
+            pulse_style=style,
+        ),
         MofNCompleteColumn(),
         TaskProgressColumn(),
         TimeElapsedColumn(),
@@ -571,9 +698,14 @@ def stage_progress(stage, description, total):
 @contextmanager
 def download_progress(description, total_bytes):
     with Progress(
-        SpinnerColumn(),
+        SpinnerColumn(style="info"),
         TextColumn("{task.description}", style="info"),
-        BarColumn(bar_width=None),
+        BarColumn(
+            bar_width=None,
+            complete_style="success",
+            finished_style="success",
+            pulse_style="info",
+        ),
         DownloadColumn(),
         TransferSpeedColumn(),
         TimeElapsedColumn(),
@@ -592,11 +724,11 @@ def render_addon_summary(summary):
         and not summary.get("failures")
     ):
         console.print(
-            Panel(
+            _panel(
                 Text("No .bin or .gma files found.", style="muted"),
-                title=_panel_title("NOTHING TO DO", style="muted"),
+                title="NOTHING TO DO",
                 border_style="muted",
-                expand=False,
+                title_style="panel.muted",
             )
         )
         return
@@ -623,11 +755,11 @@ def render_addon_summary(summary):
 def render_archive_summary(summary):
     if not summary.get("found", 0):
         console.print(
-            Panel(
+            _panel(
                 Text("No archives found.", style="muted"),
-                title=_panel_title("NOTHING TO DO", style="muted"),
+                title="NOTHING TO DO",
                 border_style="muted",
-                expand=False,
+                title_style="panel.muted",
             )
         )
         return

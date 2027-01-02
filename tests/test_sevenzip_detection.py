@@ -2105,6 +2105,36 @@ class UiAndCliTests(unittest.TestCase):
             ui.render_addon_summary(summary)
         self.assertIn("Failed-Extracts", capture.get())
 
+    def test_menu_shows_supported_formats_and_input_hint(self):
+        with ui.console.capture() as capture:
+            ui.render_menu(cli._menu_items())
+        output = capture.get()
+
+        self.assertIn("Unpack ZIP, RAR, and 7Z archives", output)
+        self.assertIn("Type a number (1-6) and press Enter", output)
+        self.assertNotIn("TAR", output)
+
+    def test_help_mentions_tool_download_and_supported_formats(self):
+        with ui.console.capture() as capture:
+            ui.render_help()
+        output = capture.get()
+
+        self.assertIn(".zip", output)
+        self.assertIn(".rar", output)
+        self.assertIn(".7z", output)
+        self.assertIn("download", output)
+
+    def test_confirm_continue_defaults_to_cancel(self):
+        with (
+            mock.patch.object(ui.Prompt, "ask", return_value="n") as ask,
+            mock.patch.object(ui, "console"),
+        ):
+            result = ui.confirm_continue("WARNING", ["Close files first."])
+
+        self.assertFalse(result)
+        self.assertEqual(ask.call_args.kwargs["default"], "n")
+        self.assertFalse(ask.call_args.kwargs["case_sensitive"])
+
     def test_cli_eof_during_pause_exits_with_failure(self):
         with (
             mock.patch.object(cli.ui, "configure_logging"),

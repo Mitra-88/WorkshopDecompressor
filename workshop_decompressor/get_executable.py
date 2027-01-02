@@ -708,7 +708,7 @@ def ensure_executable_paths(names=None):
         ui.render_spacer()
 
         if ui.confirm_continue(
-            "Download tools",
+            "DOWNLOAD TOOLS",
             (
                 "The missing tools can be downloaded from the project's nightly releases:",
                 f"Missing: {', '.join(missing)}",
@@ -785,7 +785,7 @@ def ensure_executable_paths(names=None):
     else:
         ui.render_spacer()
         ui.render_message(
-            "Success! All required tools were found automatically.",
+            "All required tools found.",
             "success",
         )
         ui.render_spacer()

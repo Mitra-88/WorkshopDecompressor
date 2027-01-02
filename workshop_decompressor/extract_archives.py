@@ -39,8 +39,8 @@ MAX_WORKERS = 10
 ARCHIVE_EXTENSIONS = frozenset({".zip", ".rar", ".7z"})
 
 ARCHIVE_WARNING_LINES = (
-    "Archive extraction modifies files.",
-    "Ensure files are not in use.",
+    "Archive extraction writes new files next to each archive.",
+    "Close any program using these files before continuing.",
 )
 
 _warning_confirmed = False
