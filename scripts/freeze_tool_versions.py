@@ -9,12 +9,10 @@ ROOT = Path(__file__).resolve().parents[1]
 SEVEN_ZIP_NAME = {
     "Windows": "7zbridge.exe",
     "Linux": "7zbridge",
-    "Darwin": "7zbridge",
 }
 FASTGMAD_NAME = {
     "Windows": "fastgmad.exe",
     "Linux": "fastgmad",
-    "Darwin": "fastgmad",
 }
 
 

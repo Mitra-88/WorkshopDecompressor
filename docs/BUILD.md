@@ -30,7 +30,7 @@ uv run python scripts/freeze_tool_versions.py
 uv run pyinstaller --noconfirm --onefile --console --icon "assets/icon/WorkshopDecompressor.ico" --name "WorkshopDecompressor" --clean --optimize 2 --version-file "version.txt" --add-data "build_commit.txt;." --add-data "build_tools.txt;." --add-data "build_date.txt;." --add-data "resources/bin/Windows;resources/bin/Windows" --paths . "main.py"
 ```
 
-## Linux and macOS
+## Linux
 
 In a terminal:
 
@@ -46,14 +46,14 @@ uv run python scripts/freeze_tool_versions.py
 uv run pyinstaller --noconfirm --onefile --console --strip --name "WorkshopDecompressor" --clean --optimize 2 --add-data "build_commit.txt:." --add-data "build_tools.txt:." --add-data "build_date.txt:." --add-data "resources/bin/Linux:resources/bin/Linux" --paths . "main.py"
 ```
 
-Replace `Linux` with `Darwin` for macOS. Linux and macOS builds need `fastgmad` and the 7-Zip bridge bundle (`7zbridge` plus `7z.so`) under `resources/bin/<OS>`; `7zz` is kept for archive fixture creation and benchmarks.
+Linux builds need `fastgmad` and the 7-Zip bridge bundle (`7zbridge` plus `7z.so`) under `resources/bin/Linux`; `7zz` is kept for archive fixture creation and benchmarks.
 
 > [!NOTE]
-> The Linux and macOS commands omit `--version-file` and `--icon` because those options are Windows-specific in this workflow. They also add `--strip` to reduce the executable size.
+> The Linux commands omit `--version-file` and `--icon` because those options are Windows-specific in this workflow. They also add `--strip` to reduce the executable size.
 
 ## Bundled tools
 
-`resources/bin/<OS>` contains the prebuilt `7zz` and `fastgmad` binaries used by the executable and by local test runs. Keep each operating system's pair together and replace both files as a pair.
+`resources/bin/<OS>` contains the prebuilt `7zz`, `7zbridge`, `7z.dll`/`7z.so`, `fastgmad`, and license files used by the executable and by local test runs. Replace each operating system's complete bundle together, keeping the exact filenames.
 
 ## Tests
 

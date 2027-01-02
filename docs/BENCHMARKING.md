@@ -27,13 +27,12 @@ The benchmark system has two deliberately separate layers.
 
 Every normal CI run on GitHub-hosted runners executes `scripts/run_fast_tests.py`. The runner is a standard-library `unittest` entry point with a controlled allowlist:
 
-- `tests/test_sevenzip_detection.py`
-- `tests/test_concurrency.py`
+- `tests/test_sevenzip_detection.py`, `test_extraction_report.py`, `test_gma_index.py`, `test_verify_outputs.py`, `test_legacy_bin.py`, `test_concurrency.py`, `test_no_color.py`, `test_tool_recovery.py`, `test_tool_versions.py`, `test_helper_scripts.py`, and `test_update_check.py`
 - every `tests/test_bench_*.py` module, which covers the benchmark harness, fixture definitions, measurement helpers, regression logic, CLI behavior, output correctness validation, and small real-binary checks.
 
 `test_gma_volume.py` is explicitly excluded because it writes and extracts about 1 GB. CI applies no wall-clock thresholds, saves no baseline, and runs no full benchmark workload. The synthetic regression tests use fabricated run reports to test comparison logic. Tiny smoke tests use real binaries but assert exit codes, report structure, and correctness only, never elapsed time.
 
-The three existing operating system jobs in `.github/workflows/build.yml` run the same fast runner command. The workflow keeps its existing triggers (`push` to `master` on selected paths and `workflow_dispatch`), permissions, job definitions, and all other steps. There is no self-hosted workflow, no scheduled performance job, and no timing gate.
+The Windows and Linux jobs in `.github/workflows/build.yml` run the same fast runner command. The workflow also runs on pull requests to `master`, cancels superseded runs, and watches the tested source, configuration, resources, and submodule paths. There is no self-hosted workflow, no scheduled performance job, and no timing gate.
 
 **Layer 2: controlled local timing runs**
 
@@ -114,29 +113,27 @@ The sixteen canonical workload IDs are defined in `benchmarks/bench_fixtures.py`
 | `fastgmad_single` | addons | 8 copies of one single-entry GMA whose entry is 512 MiB (`512 * 1024 * 1024` bytes). Stresses large-file GMA throughput and the thread pool. | Yes |
 | `fastgmad_multi` | addons | 4 copies of one GMA containing 4096 entries of 256 KiB each (1 GiB of payload per GMA). Stresses per-entry header and extraction overhead. | Yes |
 | `archive_single_7z` | archives | One LZMA2 `.7z` containing one 128 MiB semi-random member. Exercises a lone wide archive receiving the full CPU budget. | Yes |
-| `archive_standalone_xz` | archives | One `.xz` containing one 128 MiB semi-random member. Exercises an uncapped standalone multithreaded archive. | Yes |
-| `archive_standalone_bz2` | archives | One `.bz2` containing one 128 MiB semi-random member. Exercises the two-thread BZip2 cap. | Yes |
-| `archive_single_thread` | archives | Ten `.tar.gz` files, each containing one 64 MiB deterministic member. Exercises the shared single-threaded plain-file pool. | Yes |
+| `archive_single_thread` | archives | Ten `.zip` files, each containing one 64 MiB deterministic member. Exercises the shared single-threaded plain-file pool. | Yes |
 
-Addon workloads run through the addon pipeline (`fastgmad` plus 7-Zip for legacy files). Archive workloads run through the archive pipeline with 7-Zip. File contents use deterministic SHAKE256 streams, fixed GMA/tar/gzip metadata, and fixed archive staging times, not OS randomness.
+Addon workloads run through the addon pipeline (`fastgmad` plus Python legacy `.bin` decompression). Archive workloads run through the archive pipeline with 7-Zip. File contents use deterministic SHAKE256 streams, fixed GMA/zip metadata, and fixed archive staging times, not OS randomness.
 
 ### Mixed Archive Workloads
 
-The nine mixed combinations are written as `(wide .7z, narrow .bz2, plain .tar.gz)`. Wide archives are multithreaded LZMA2, narrow archives are BZip2 capped at two threads, and plain archives are single-threaded `.tar.gz` files. The combinations exercise batch packing, thread-slot budgets, spare-slot filling, and leftover plain-file pools.
+The mixed combinations are written as `(wide .7z, plain .zip)`. Wide archives are multithreaded LZMA2 and plain archives are single-threaded `.zip` files. The combinations exercise batch packing, thread-slot budgets, spare-slot filling, and leftover plain-file pools.
 
-| Workload ID | `(wide .7z, narrow .bz2, plain .tar.gz)` | Profiles |
+| Workload ID | `(wide .7z, plain .zip)` | Profiles |
 |---|---|---|
-| `archive_multi_7z` | `(4, 0, 0)` | full |
-| `archive_mixed` | `(4, 0, 10)` | full |
-| `mix_4_0_2` | `(4, 0, 2)` | quick, full |
-| `mix_0_2_6` | `(0, 2, 6)` | quick, full |
-| `mix_0_4_10` | `(0, 4, 10)` | full |
-| `mix_2_2_10` | `(2, 2, 10)` | full |
-| `mix_4_2_6` | `(4, 2, 6)` | full |
-| `mix_4_4_4` | `(4, 4, 4)` | full |
-| `mix_1_1_8` | `(1, 1, 8)` | quick, full |
+| `archive_multi_7z` | `(4, 0)` | full |
+| `archive_mixed` | `(4, 10)` | full |
+| `mix_4_0_2` | `(4, 2)` | quick, full |
+| `mix_0_2_6` | `(0, 8)` | quick, full |
+| `mix_0_4_10` | `(0, 14)` | full |
+| `mix_2_2_10` | `(2, 12)` | full |
+| `mix_4_2_6` | `(4, 8)` | full |
+| `mix_4_4_4` | `(4, 8)` | full |
+| `mix_1_1_8` | `(1, 9)` | quick, full |
 
-Each wide `.7z` and narrow `.bz2` carries a 128 MiB member; each plain `.tar.gz` carries a 64 MiB member. The full profile and several mixed cases extract multiple GiB and retain fixture artifacts in the cache. Plan for roughly 10 GiB or more of free temporary and cache storage before a full run, and use `compile_plan()` in `bench_fixtures.py` for conservative preflight storage estimates. These are planning estimates, not exact byte predictions for 7-Zip or gzip outputs; actual sizes and checksums are recorded in each report's fixture manifests.
+Each wide `.7z` carries a 128 MiB member; each plain `.zip` carries a 64 MiB member. The full profile and several mixed cases extract multiple GiB and retain fixture artifacts in the cache. Plan for roughly 10 GiB or more of free temporary and cache storage before a full run, and use `compile_plan()` in `bench_fixtures.py` for conservative preflight storage estimates. These are planning estimates, not exact byte predictions for 7-Zip or deflate outputs; actual sizes and checksums are recorded in each report's fixture manifests.
 
 ## Deterministic Fixtures and Cache
 
@@ -144,7 +141,7 @@ Fixtures are compiled from frozen recipes in `benchmarks/bench_fixtures.py`:
 
 - Payload bytes come from SHAKE256 streams with fixed seeds and fixed lengths.
 - GMA headers carry version 3 format, real CRC32 values, fixed titles, fixed descriptions, and fixed authors.
-- Tar, gzip, and GMA metadata is fixed. 7-Zip containers are built from staging directories with fixed mtimes and relative member names.
+- Zip and GMA metadata is fixed. 7-Zip containers are built from staging directories with fixed mtimes and relative member names.
 - Container bytes built by 7-Zip are tied to the exact 7-Zip binary. The toolchain key for those artifacts is `7zz:<sha256>`. Artifacts built by Python use `python:<implementation>:<version>` as their toolchain key.
 
 The cache lifecycle has these protections:
@@ -188,9 +185,9 @@ Windows reports:
 
 Setup or accounting failures raise `MeasurementError` and mark the sample invalid. Zero values are never substituted for failed measurements.
 
-### Linux and macOS: POSIX `RUSAGE_CHILDREN` Accounting
+### Linux: POSIX `RUSAGE_CHILDREN` Accounting
 
-On Linux and macOS, `run_process_tree` starts the worker in a new session and reads `resource.getrusage(resource.RUSAGE_CHILDREN)` before and after the process. `cpu_seconds` is the non-negative delta of child user plus system CPU time. On timeout, the worker process group is killed with `SIGKILL`.
+On Linux, `run_process_tree` starts the worker in a new session and reads `resource.getrusage(resource.RUSAGE_CHILDREN)` before and after the process. `cpu_seconds` is the non-negative delta of child user plus system CPU time. On timeout, the worker process group is killed with `SIGKILL`.
 
 POSIX reports:
 
@@ -205,8 +202,6 @@ The POSIX `RUSAGE_CHILDREN` delta is an accounting total for waited processes, n
 
 **Linux specifics:** Linux uses the POSIX path above. Linux accounting research evaluated official kernel documentation for cgroup v2 (`cpu.stat`, `memory.peak`, delegation, and no-internal-process constraints), PSI, taskstats, `/proc`, and `getrusage`/`wait4`. In the WSL development environment cgroup v2 was available but not delegated to uid 1000, so per-run cgroup accounting would require root or delegated privileges. The harness therefore stays unprivileged and uses `RUSAGE_CHILDREN` for waited-descendant CPU, reporting peak memory and process counts as unavailable. The harness also does not control CPU frequency scaling, cgroup limits, container limits, page cache state, or background load. Parallel Linux runs in containers or on shared hosts are not comparable unless the environment is kept matched.
 
-**macOS specifics:** macOS uses the same POSIX path, and its runtime behavior is unverified in this repository. The project marks macOS as untested in `README.md` and `docs/BUILD.md`. The bundled Darwin `fastgmad` is the same 0.8.0 build as the other platforms and includes summary v1 and `--strict` support, but macOS execution is not exercised here. Treat macOS timings and baselines as provisional until verified on the target Apple Silicon machine. Do not compare macOS results with Windows or Linux results.
-
 ### Scheduling Jitter Probe
 
 `TimerJitterProbe` runs a thread in the harness process at a 5.0 ms target interval while the worker executes. It records how late each scheduled wake-up was, along with the number of missed intervals, and reports `interval_ms`, `samples`, `missed`, `p50_ms`, `p95_ms`, `p99_ms`, and `max_ms`. When no samples are collected, the numeric fields are `null`, not zero.
@@ -215,7 +210,7 @@ The regression metric `scheduling_jitter` uses `jitter.p99_ms`. It is a heuristi
 
 ## Output Correctness Validation
 
-`bench_fixtures.validate_output(workload_id, run_dir, worker_result, tool_capabilities)` runs after timing for every sample that produced a worker result. It verifies expected extracted files, byte sizes, and content checksums against the workload's frozen output contract; checks summary counts and failure counts; and compares observed warning counts and files against expected warnings derived from the workload and probed tool capabilities.
+`bench_fixtures.validate_output(workload_id, run_dir, worker_result, tool_capabilities)` runs after timing for every sample that produced a worker result. It verifies expected extracted files, byte sizes, and content checksums against the workload's frozen output contract; checks summary counts and failure counts; and compares observed warning counts and files against expected warnings for the workload.
 
 Validation returns:
 
@@ -306,7 +301,7 @@ A benchmark run report has these top-level keys:
 
 Current measurement condition values are `wall_scope: external_monotonic_process_tree`, `sample_order: round_robin_workloads`, `validation_outside_timing: true`, `fixture_preparation: fresh_copy_per_sample`, `filesystem_cache: uncontrolled`, `background_load: uncontrolled`, a 900 second timeout, a 5.0 ms jitter interval, and the selected warm-up count. The protocol hash covers these settings, schema and harness versions, and warm-up count.
 
-Environment data includes operating system fields, Python implementation and version, CPU model and core counts, available CPUs and CPU budget, affinity count and source, total memory, storage fields, and `seven_zip` and `fastgmad` entries with version (fastgmad has no version banner, so its version is `null`), SHA-256, and origin (`bundled`, `external`, or `missing`). Environment data contains no absolute paths, usernames, or hostnames.
+Environment data includes operating system fields, Python implementation and version, CPU model and core counts, available CPUs and CPU budget, affinity count and source, total memory, storage fields, and `seven_zip`, `sevenzip_bridge`, `sevenzip_library`, and `fastgmad` entries with version (fastgmad version is `null`), SHA-256, and origin (`bundled`, `external`, or `missing`). Environment data contains no absolute paths, usernames, or hostnames.
 
 ### Baseline Wrapper
 
@@ -464,7 +459,7 @@ Illustrative POSIX-style values are shown. Numbers and IDs are examples, not rec
     "archive_single_7z": {
       "definition_sha256": "example-definition-sha256",
       "mode": "archives",
-      "parameters": {"wide_7z": 1, "narrow_bz2": 0, "plain_tar_gz": 0, "standalone_xz": 0},
+      "parameters": {"wide_7z": 1, "plain_zip": 0, "archive_count": 1},
       "expected": {"found": 1, "processed": 1, "failed": 0},
       "profiles": ["quick", "full"]
     }
@@ -517,7 +512,7 @@ Illustrative POSIX-style values are shown. Numbers and IDs are examples, not rec
 }
 ```
 
-On Windows, the same excerpt has `"accounting": "windows_job_object"`, `"peak_memory_mib": 310.5`, `"peak_memory_kind": "job_commit"`, `"processes_total": 34`, and `"processes_active_at_query": 0`. On Linux and macOS those fields are `null`. This excerpt is abbreviated; a real report includes full definitions, manifests, environment, all observed metrics, and all samples.
+On Windows, the same excerpt has `"accounting": "windows_job_object"`, `"peak_memory_mib": 310.5`, `"peak_memory_kind": "job_commit"`, `"processes_total": 34`, and `"processes_active_at_query": 0`. On Linux those fields are `null`. This excerpt is abbreviated; a real report includes full definitions, manifests, environment, all observed metrics, and all samples.
 
 ### Formatted Comparison Excerpt
 
@@ -564,7 +559,7 @@ Use this checklist for a timing run whose numbers you intend to keep:
 3. **Free disk and choose an external cache.** The cache must be outside the repository. Reusing a validated `--fixture-cache` saves fixture build time, but the harness still verifies checksums and toolchain identity and copies fresh inputs per sample.
 4. **Match the protocol.** Use the same profile or explicit `--cases` list, the same `--warmup`, the same `--repeats`, the same timeout and harness version, and the same policy. The compatibility check enforces protocol settings; do not edit a baseline to bypass a mismatch.
 5. **Run the baseline and candidate under the same conditions.** On one machine, run the baseline revision and candidate revision back to back in the same quiet session when possible. Use `--core-dir` to point at another checkout's `workshop_decompressor` while keeping the current repository's bundled tools. Remember that tool hashes and versions are hard compatibility fields.
-6. **Run full, not quick, for baselines.** Default quick has one sample and is insufficient under the default policy. Full defaults to five repeats across all sixteen workloads. Use `--warmup 1` only if both sides use it.
+6. **Run full, not quick, for baselines.** Default quick has one sample and is insufficient under the default policy. Full defaults to five repeats across all fourteen workloads. Use `--warmup 1` only if both sides use it.
 7. **Inspect before deciding.** Check `compatibility`, `totals`, invalid samples, `missing_metrics`, `relative_variation`/MAD, scheduling jitter, and the raw sample rows. A regression flag with high variation is a reason to rerun, not proof. A baseline update is a separate explicit action.
 8. **Keep artifacts clean.** Reports go under ignored `dist/bench/` if not intentionally tracked. Bootstrap and temporary directories stay outside the repository and are removed automatically unless `--keep-failed` or `--fixture-cache` keeps them. Use repo-relative paths in any tracked baseline and verify it contains no absolute user paths, usernames, or hostnames.
 
@@ -572,15 +567,15 @@ To reproduce a reported run, use the report's command-equivalent profile or case
 
 ## GitHub-Hosted CI vs Controlled Hardware
 
-GitHub's official documentation describes standard GitHub-hosted runners as fresh virtual machines for each job, except for single-CPU container runners, which this project does not use. Runner images and preinstalled software are maintained by GitHub in the `actions/runner-images` repository; GitHub states that software tools in GitHub-owned images are updated weekly over several days, and that `-latest` labels point to the latest stable GitHub-provided image, which may not be the newest OS version from the vendor. The reference table accessed on 2026-12-27 lists public-repository standard runners with 4 CPU, 16 GB RAM, and 14 GB SSD for `ubuntu-latest` and `windows-latest`, and 3 CPU (M1), 7 GB RAM, and 14 GB SSD arm64 for `macos-latest`; private-repository specs for Linux and Windows are listed with 2 CPU and 8 GB RAM. GitHub also notes that macOS jobs may wait longer to start during high demand.
+GitHub's official documentation describes standard GitHub-hosted runners as fresh virtual machines for each job, except for single-CPU container runners, which this project does not use. Runner images and preinstalled software are maintained by GitHub in the `actions/runner-images` repository; GitHub states that software tools in GitHub-owned images are updated weekly over several days, and that `-latest` labels point to the latest stable GitHub-provided image, which may not be the newest OS version from the vendor. The reference table accessed on 2026-12-27 lists public-repository standard runners with 4 CPU, 16 GB RAM, and 14 GB SSD for `ubuntu-latest` and `windows-latest`, and private-repository specs for Linux and Windows are listed with 2 CPU and 8 GB RAM.
 
 Those facts make hosted runners suitable for correctness checks and unsuitable for comparing wall-clock performance across runs:
 
 - Jobs may land on different VM instances, and `-latest` images change over time.
 - Hosted runners are shared infrastructure with no retained performance tuning, power plan, or quiet state controlled by this project.
-- Windows, Linux, and macOS runners have different architectures, tool builds, and available metrics.
+- Windows and Linux runners have different architectures, tool builds, and available metrics.
 
-Accordingly, `.github/workflows/build.yml` runs only the fast test runner on `windows-latest`, `ubuntu-latest`, and `macos-latest`. Its `workflow_dispatch` trigger and `push` path filters are unchanged from the normal build workflow. There is no scheduled performance workflow, no hosted timing gate, and no self-hosted runner requirement. If dedicated controlled hardware is added in the future, it should be an explicitly opted-in, separate manual workflow on that hardware with an explicit runner label; it is not part of this repository today.
+Accordingly, `.github/workflows/build.yml` runs only the fast test runner on `windows-latest` and `ubuntu-26.04`. Its `workflow_dispatch` trigger and `push` path filters are unchanged from the normal build workflow. There is no scheduled performance workflow, no hosted timing gate, and no self-hosted runner requirement. If dedicated controlled hardware is added in the future, it should be an explicitly opted-in, separate manual workflow on that hardware with an explicit runner label; it is not part of this repository today.
 
 Official references:
 
@@ -599,4 +594,4 @@ Official references:
 | Exit code 1 and `samples were invalid` | Inspect `samples[].reasons` and `validation` in the written report. Use `--keep-failed` and rerun on a controlled machine if the cause is environmental. |
 | Comparison outcome `incompatible` | A hard compatibility field differs, such as OS build, CPU, Python, tool hash, protocol, workload definition, or fixture manifest. Use a matching baseline or create a new one for that environment. |
 | Baseline update refused with exit code 2 | Candidate invalid, insufficient samples, different workload set, incompatible environment, or invalid existing baseline. Nothing is overwritten. |
-| Missing `memory`, `cpu`, or process metrics on Linux/macOS | POSIX reporting intentionally returns `null` for unavailable metrics. Check `missing_metrics`; only required metrics cause insufficiency. |
+| Missing `memory`, `cpu`, or process metrics on Linux | POSIX reporting intentionally returns `null` for unavailable metrics. Check `missing_metrics`; only required metrics cause insufficiency. |

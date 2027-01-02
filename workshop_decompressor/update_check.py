@@ -27,8 +27,6 @@ def _state_path():
 
     if system == "Windows":
         base = os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local"
-    elif system == "Darwin":
-        base = Path.home() / "Library" / "Application Support"
     else:
         base = os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config"
 

@@ -217,6 +217,7 @@ def _strict_supported(fastgmad_path):
                 timeout=_STRICT_PROBE_TIMEOUT,
             )
         except TimeoutExpired, OSError:
+            _strict_probe_cache[fastgmad_path] = False
             return False
 
         supported = "--strict" in result.stderr
@@ -242,9 +243,31 @@ def _fastgmad_reason(stderr, returncode):
     return first.strip()
 
 
+def _bin_destination_name(bin_file):
+    stem = Path(bin_file).stem
+    if stem.lower().endswith(".bin") or stem == "WorkshopDecompressor":
+        return f"{stem}.gma"
+    return stem
+
+
+def _bin_gma_name(bin_file):
+    stem = Path(bin_file).stem
+    if stem.lower().endswith(".gma"):
+        return stem
+    return f"{stem}.gma"
+
+
+def _unlink_quiet(path):
+    try:
+        Path(path).unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
 def extract_bin_file(bin_file, _fastgmad_path=None):
     bin_file = Path(bin_file)
     extract_dir = None
+    destination = None
 
     try:
         extract_dir = unique_name(bin_file.parent / "Extracted-Bin")
@@ -258,7 +281,7 @@ def extract_bin_file(bin_file, _fastgmad_path=None):
                 partial=extract_dir,
             )
 
-        destination = extract_dir / bin_file.stem
+        destination = extract_dir / _bin_destination_name(bin_file)
         result = extract_legacy_bin(bin_file, destination)
         logger.debug(
             "Extracted %s (%d bytes, %d trailing bytes)%s.",
@@ -274,8 +297,8 @@ def extract_bin_file(bin_file, _fastgmad_path=None):
         return _outcome(bin_file, True, warning=None)
 
     except LegacyBinError as exc:
-        if extract_dir is not None:
-            (extract_dir / bin_file.stem).unlink(missing_ok=True)
+        if destination is not None:
+            _unlink_quiet(destination)
         return _outcome(
             bin_file,
             False,
@@ -283,8 +306,8 @@ def extract_bin_file(bin_file, _fastgmad_path=None):
             partial=extract_dir,
         )
     except OSError as exc:
-        if extract_dir is not None:
-            (extract_dir / bin_file.stem).unlink(missing_ok=True)
+        if destination is not None:
+            _unlink_quiet(destination)
         return _outcome(
             bin_file,
             False,
@@ -456,6 +479,7 @@ def _process_parallel(
     tool_path,
     progress_factory,
     debug_label,
+    source_map=None,
 ):
     processed = 0
     failures = []
@@ -477,6 +501,12 @@ def _process_parallel(
 
                 for future in as_completed(futures):
                     source = futures[future]
+                    report_source = Path(source)
+                    extra_partials = ()
+                    if source_map is not None:
+                        mapped = source_map.get(_path_key(source))
+                        if mapped is not None:
+                            report_source, extra_partials = mapped
 
                     try:
                         outcome = future.result()
@@ -491,11 +521,21 @@ def _process_parallel(
                     processed += 1
 
                     if not outcome["success"]:
+                        partial = outcome.get("partial")
+                        partials = []
+                        if partial:
+                            if isinstance(partial, (list, tuple)):
+                                partials.extend(partial)
+                            else:
+                                partials.append(partial)
+                        partials.extend(extra_partials)
                         info = record_failure(
-                            outcome["file"],
-                            outcome.get("partial"),
+                            report_source,
+                            partials or None,
                             outcome.get("error") or "Unknown cause.",
                         )
+                        outcome["file"] = report_source
+                        outcome["input_file"] = Path(source)
                         outcome["quarantined"] = info["quarantined"]
                         if info["errors"]:
                             outcome["error"] = (
@@ -520,6 +560,25 @@ def _process_parallel(
                     executor.shutdown(wait=True)
 
     return processed, failures, warnings
+
+
+def _derived_gma_sources(bin_files, gma_files):
+    candidates_by_parent = {}
+    for gma_file in gma_files:
+        gma_path = Path(gma_file)
+        parent = gma_path.parent
+        if not parent.name.startswith("Extracted-Bin"):
+            continue
+        candidates_by_parent.setdefault(_path_key(parent.parent), []).append(gma_path)
+    mapping = {}
+    for bin_file in bin_files:
+        bin_path = Path(bin_file)
+        expected_name = _bin_gma_name(bin_path)
+        for gma_path in candidates_by_parent.get(_path_key(bin_path.parent), ()):
+            if gma_path.name == expected_name:
+                mapping[_path_key(gma_path)] = (bin_path, (gma_path,))
+                break
+    return mapping
 
 
 def run_addon_extraction(exec_paths, progress_factory=None):
@@ -601,6 +660,7 @@ def run_addon_extraction(exec_paths, progress_factory=None):
 
     logger.info("[5/6] Scanning and extracting .gma files...")
     gma_files = find_files_with_extension(".gma", skip_paths=failed_partials)
+    derived_gma_sources = _derived_gma_sources(bin_files, gma_files)
 
     gma_processed = 0
     gma_failures = []
@@ -625,6 +685,7 @@ def run_addon_extraction(exec_paths, progress_factory=None):
             exec_paths["fastgmad"],
             progress_factory,
             "GMA",
+            source_map=derived_gma_sources,
         )
         gma_elapsed = time() - gma_started
         logger.info(
@@ -644,6 +705,11 @@ def run_addon_extraction(exec_paths, progress_factory=None):
     extraction_failures = bin_failures + gma_failures
     warnings = bin_warnings + gma_warnings
     failed_sources = {outcome["file"] for outcome in extraction_failures}
+    failed_sources.update(
+        outcome["input_file"]
+        for outcome in extraction_failures
+        if outcome.get("input_file") is not None
+    )
     succeeded = [file for file in bin_files + gma_files if file not in failed_sources]
     move_failures = []
     moved_count = move_files_to_leftover(

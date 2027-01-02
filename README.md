@@ -30,7 +30,7 @@ Workshop Decompressor is a free, open-source command-line tool for Garry's Mod p
 ## Features
 
 - Extracts modern `.gma` and legacy `.bin` addons from SteamCMD, websites, or offline installs.
-- Extracts `.zip`, `.rar`, `.7z`, `.tar`, `.tar.gz`, `.tar.xz`, `.tar.bz2`, `.xz`, and `.bz2` archives with the bundled 7-Zip.
+- Extracts `.zip`, `.rar`, and `.7z` archives with the bundled 7-Zip.
 - Scales CPU use from the available headroom, so the PC stays responsive.
 - Shows numbered steps, progress counts, per-file warnings, and a completion summary in a Rich console UI.
 - Ships as one native executable per OS, with extraction tools already inside.
@@ -43,10 +43,10 @@ Both tools extract Garry's Mod addons, but they differ in scope.
 | What people care about | GWTool | Workshop Decompressor |
 |---|---|---|
 | Windows | Yes | Yes |
-| macOS and Linux | No | Yes |
+| Linux | No | Yes |
 | Modern `.gma` files | Yes | Yes |
 | Legacy `.bin` files | Manual steps | Drop in and run |
-| ZIP, RAR, 7Z, TAR... | No | Yes |
+| ZIP, RAR, 7Z | No | Yes |
 | Still maintained | Last updated 2012 | Yes |
 
 ## System Requirements
@@ -56,14 +56,11 @@ Both tools extract Garry's Mod addons, but they differ in scope.
 | Operating system | Supported versions | Architecture |
 |---|---|---|
 | Windows | 11, 10 (1809 or later) | 64-bit |
-| GNU/Linux | Debian 13, Ubuntu 22.04, Fedora 44, Arch Linux, OpenSUSE | 64-bit |
-| macOS | 14.4 (Sonoma) or higher | ARM64 |
-
-macOS builds target Apple Silicon. They are not verified on real hardware, but should work.
+| GNU/Linux | Debian 13, Ubuntu 26.04, Fedora 44, Arch Linux, OpenSUSE | 64-bit |
 
 ### CPU
 
-The bundled 7-Zip and fastgmad binaries need an x86-64-v3 CPU with AVX2: roughly Intel from 2013 or AMD from 2015 onward. A few entry-level chips from those years lack it. The macOS build is ARM64 and does not have this requirement.
+The bundled 7-Zip and fastgmad binaries need an x86-64-v3 CPU with AVX2: roughly Intel from 2013 or AMD from 2015 onward. A few entry-level chips from those years lack it.
 
 You do not need to check this yourself. Before extraction, the program tests both tools and, if your CPU cannot run them, explains the problem and lets you point it at your own 7-Zip or fastgmad build.
 
@@ -87,7 +84,7 @@ You do not need to check this yourself. Before extraction, the program tests bot
 > [!CAUTION]
 > The folder you run it from must be writable. The tool checks this up front and tells you if it is not.
 
-- On Linux and macOS, run `chmod +x WorkshopDecompressor` once. The bundled tools fix their own permissions.
+- On Linux, run `chmod +x WorkshopDecompressor` once. The bundled tools fix their own permissions.
 
 > [!NOTE]
 > Colors follow the `NO_COLOR` standard. Set it to any non-empty value to drop ANSI colors while keeping bold and underline styling.
@@ -129,7 +126,7 @@ This project is licensed under the [GNU General Public License v3.0](LICENSE).
 
 ### Tools and technologies
 
-- [7-Zip](https://www.7-zip.org/): extracts `.bin`, `.rar`, and other archive formats (bundled, forked).
+- [7-Zip](https://www.7-zip.org/): extracts `.zip`, `.rar`, and `.7z` archives (bundled, forked).
 - [fastgmad](https://github.com/WilliamVenner/fastgmad): fast gmad reimplementation for `.gma` extraction (bundled, forked).
 - [Rich](https://rich.readthedocs.io/en/latest/): console formatting, progress bars, and enhanced terminal output.
 - [PyInstaller](https://www.pyinstaller.org/): standalone executables.

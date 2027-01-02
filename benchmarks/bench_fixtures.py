@@ -1,15 +1,12 @@
 """Deterministic fixtures, cache manifests and output validation for benchmarks.
 
 Fixtures are compiled from frozen recipes. Payload bytes come from SHAKE256
-streams, GMA entries carry real CRC32 values, tar/gzip/GMA metadata is fixed,
-and 7zz-built containers use fixed staging mtimes and relative member names.
+streams, GMA entries carry real CRC32 values, and GMA/zip metadata is fixed.
 Archive container bytes are scoped to the exact 7zz toolchain.
 """
 
 import copy
-import gzip
 import hashlib
-import io
 import json
 import lzma
 import os
@@ -18,9 +15,9 @@ import random
 import re
 import shutil
 import subprocess
-import tarfile
 import tempfile
 import time
+import zipfile
 import zlib
 from collections import Counter, defaultdict
 from functools import cache
@@ -44,8 +41,6 @@ FULL_WORKLOADS = (
     "fastgmad_multi",
     "archive_single_7z",
     "archive_multi_7z",
-    "archive_standalone_xz",
-    "archive_standalone_bz2",
     "archive_single_thread",
     "archive_mixed",
     "mix_4_0_2",
@@ -60,15 +55,15 @@ FULL_WORKLOADS = (
 _ADDON_WORKLOADS = frozenset(("volume", "fastgmad_single", "fastgmad_multi"))
 
 _MIXES = {
-    "archive_multi_7z": (4, 0, 0),
-    "archive_mixed": (4, 0, 10),
-    "mix_4_0_2": (4, 0, 2),
-    "mix_0_2_6": (0, 2, 6),
-    "mix_0_4_10": (0, 4, 10),
-    "mix_2_2_10": (2, 2, 10),
-    "mix_4_2_6": (4, 2, 6),
-    "mix_4_4_4": (4, 4, 4),
-    "mix_1_1_8": (1, 1, 8),
+    "archive_multi_7z": (4, 0),
+    "archive_mixed": (4, 10),
+    "mix_4_0_2": (4, 2),
+    "mix_0_2_6": (0, 8),
+    "mix_0_4_10": (0, 14),
+    "mix_2_2_10": (2, 12),
+    "mix_4_2_6": (4, 8),
+    "mix_4_4_4": (4, 8),
+    "mix_1_1_8": (1, 9),
 }
 
 VOLUME_TOTAL_GMAS = 60
@@ -103,9 +98,7 @@ _ARTIFACT_RECIPES = {
     "gma_single_big": {"recipe": "gma.single_big", "tool": "python"},
     "gma_multi_big": {"recipe": "gma.multi_big", "tool": "python"},
     "archive_wide_7z": {"recipe": "archive.7z.lzma2_128m", "tool": "seven_zip"},
-    "archive_standalone_xz": {"recipe": "archive.xz.lzma2_128m", "tool": "seven_zip"},
-    "archive_standalone_bz2": {"recipe": "archive.bz2.128m", "tool": "seven_zip"},
-    "archive_plain_tar_gz": {"recipe": "archive.tar_gz.64m", "tool": "python"},
+    "archive_plain_zip": {"recipe": "archive.zip.64m", "tool": "python"},
 }
 
 _KNOWN_ARTIFACT_META = {}
@@ -447,12 +440,8 @@ def _artifact_file_names(artifact_id):
         return ("multi_big.gma",)
     if artifact_id == "archive_wide_7z":
         return ("wide.7z",)
-    if artifact_id == "archive_standalone_xz":
-        return ("heavy.xz",)
-    if artifact_id == "archive_standalone_bz2":
-        return ("heavy.bz2",)
-    if artifact_id == "archive_plain_tar_gz":
-        return ("plain.tar.gz",)
+    if artifact_id == "archive_plain_zip":
+        return ("plain.zip",)
     raise FixtureError(f"unknown fixture artifact: {artifact_id}")
 
 
@@ -490,11 +479,7 @@ def _artifact_members(artifact_id):
             )
             for index in range(MULTI_ENTRIES)
         )
-    if artifact_id in (
-        "archive_wide_7z",
-        "archive_standalone_xz",
-        "archive_standalone_bz2",
-    ):
+    if artifact_id == "archive_wide_7z":
         return (
             (
                 ("bytes", SEMIRAND_BYTES),
@@ -502,7 +487,7 @@ def _artifact_members(artifact_id):
                 ("sha256", _semirand_sha256()),
             ),
         )
-    if artifact_id == "archive_plain_tar_gz":
+    if artifact_id == "archive_plain_zip":
         return (
             (
                 ("bytes", PLAIN_BYTES),
@@ -563,7 +548,7 @@ def _artifact_estimated_bytes(artifact_id):
         return len(names) * 64 * 1024
     if artifact_id in ("gma_single_big", "gma_multi_big"):
         return sum(_artifact_expected_file_bytes(artifact_id).values())
-    if artifact_id == "archive_plain_tar_gz":
+    if artifact_id == "archive_plain_zip":
         return PLAIN_BYTES + 1024 * 1024
     return SEMIRAND_BYTES
 
@@ -576,7 +561,7 @@ def _artifact_file_estimates(artifact_id):
         return {name: 64 * 1024 for name in names}
     if artifact_id in ("gma_single_big", "gma_multi_big"):
         return dict(_artifact_expected_file_bytes(artifact_id))
-    if artifact_id == "archive_plain_tar_gz":
+    if artifact_id == "archive_plain_zip":
         return {names[0]: PLAIN_BYTES + 1024 * 1024}
     return {names[0]: SEMIRAND_BYTES}
 
@@ -688,8 +673,6 @@ _SEVEN_ZIP_FLAGS = {
         "wide.7z",
         ["-t7z", "-m0=lzma2", "-mx=1", "-mmt=4", "-mtc=off", "-mta=off", "-mtm=off"],
     ),
-    "archive_standalone_xz": ("heavy.xz", ["-txz", "-mmt=4", "-mx=1"]),
-    "archive_standalone_bz2": ("heavy.bz2", ["-tbzip2", "-mmt=4", "-mx=1"]),
 }
 
 
@@ -736,26 +719,17 @@ def _build_seven_zip_artifact(artifact_id, dest, seven_info):
     return _artifact_entry(artifact_id, files, seven_info["toolchain_key"])
 
 
-def _build_plain_tar_gz(dest, _seven_info):
-    target = Path(dest) / "plain.tar.gz"
+def _build_plain_zip(dest, _seven_info):
+    target = Path(dest) / "plain.zip"
     payload = _plain_bytes()
-    member = tarfile.TarInfo("data.bin")
-    member.size = len(payload)
-    member.mtime = FIXED_MTIME
-    member.mode = 0o644
-    member.uid = 0
-    member.gid = 0
-    member.uname = ""
-    member.gname = ""
-    member.type = tarfile.REGTYPE
-    with (
-        open(target, "wb") as raw,
-        gzip.GzipFile(
-            filename="", mode="wb", fileobj=raw, compresslevel=1, mtime=0
-        ) as gz,
-        tarfile.open(fileobj=gz, mode="w", format=tarfile.USTAR_FORMAT) as tar,
-    ):
-        tar.addfile(member, io.BytesIO(payload))
+    info = zipfile.ZipInfo("data.bin", date_time=(2000, 1, 1, 0, 0, 0))
+    info.compress_type = zipfile.ZIP_DEFLATED
+    info.create_system = 3
+    info.external_attr = 0o644 << 16
+    with zipfile.ZipFile(
+        target, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=1
+    ) as archive:
+        archive.writestr(info, payload)
     files = [
         {
             "name": target.name,
@@ -763,7 +737,7 @@ def _build_plain_tar_gz(dest, _seven_info):
             "sha256": _hash_file(target),
         }
     ]
-    return _artifact_entry("archive_plain_tar_gz", files, _python_toolchain_key())
+    return _artifact_entry("archive_plain_zip", files, _python_toolchain_key())
 
 
 _BUILDERS = {
@@ -774,13 +748,7 @@ _BUILDERS = {
     "archive_wide_7z": lambda dest, seven: _build_seven_zip_artifact(
         "archive_wide_7z", dest, seven
     ),
-    "archive_standalone_xz": lambda dest, seven: _build_seven_zip_artifact(
-        "archive_standalone_xz", dest, seven
-    ),
-    "archive_standalone_bz2": lambda dest, seven: _build_seven_zip_artifact(
-        "archive_standalone_bz2", dest, seven
-    ),
-    "archive_plain_tar_gz": _build_plain_tar_gz,
+    "archive_plain_zip": _build_plain_zip,
 }
 
 
@@ -809,6 +777,8 @@ def _default_tool_paths():
     base = PROJECT_ROOT / "resources" / "bin" / system
     return {
         "seven_zip": str(base / f"7zz{suffix}"),
+        "sevenzip_bridge": str(base / f"7zbridge{suffix}"),
+        "sevenzip_library": str(base / ("7z.dll" if system == "Windows" else "7z.so")),
         "fastgmad": str(base / f"fastgmad{suffix}"),
     }
 
@@ -895,45 +865,15 @@ def _workload_mode(workload_id):
 
 def _archive_counts(workload_id):
     if workload_id == "archive_single_7z":
-        return {
-            "wide_7z": 1,
-            "narrow_bz2": 0,
-            "plain_tar_gz": 0,
-            "standalone_xz": 0,
-            "archive_count": 1,
-        }
-    if workload_id == "archive_standalone_xz":
-        return {
-            "wide_7z": 0,
-            "narrow_bz2": 0,
-            "plain_tar_gz": 0,
-            "standalone_xz": 1,
-            "archive_count": 1,
-        }
-    if workload_id == "archive_standalone_bz2":
-        return {
-            "wide_7z": 0,
-            "narrow_bz2": 1,
-            "plain_tar_gz": 0,
-            "standalone_xz": 0,
-            "archive_count": 1,
-        }
+        return {"wide_7z": 1, "plain_zip": 0, "archive_count": 1}
     if workload_id == "archive_single_thread":
-        return {
-            "wide_7z": 0,
-            "narrow_bz2": 0,
-            "plain_tar_gz": 10,
-            "standalone_xz": 0,
-            "archive_count": 10,
-        }
+        return {"wide_7z": 0, "plain_zip": 10, "archive_count": 10}
     if workload_id in _MIXES:
-        wide, narrow, plain = _MIXES[workload_id]
+        wide, plain = _MIXES[workload_id]
         return {
             "wide_7z": wide,
-            "narrow_bz2": narrow,
-            "plain_tar_gz": plain,
-            "standalone_xz": 0,
-            "archive_count": wide + narrow + plain,
+            "plain_zip": plain,
+            "archive_count": wide + plain,
         }
     raise ValueError(f"unknown workload: {workload_id!r}")
 
@@ -947,21 +887,15 @@ def _workload_artifact_ids(workload_id):
         return ("gma_multi_big",)
     if workload_id == "archive_single_7z":
         return ("archive_wide_7z",)
-    if workload_id == "archive_standalone_xz":
-        return ("archive_standalone_xz",)
-    if workload_id == "archive_standalone_bz2":
-        return ("archive_standalone_bz2",)
     if workload_id == "archive_single_thread":
-        return ("archive_plain_tar_gz",)
+        return ("archive_plain_zip",)
     if workload_id in _MIXES:
-        wide, narrow, plain = _MIXES[workload_id]
+        wide, plain = _MIXES[workload_id]
         artifacts = []
         if wide:
             artifacts.append("archive_wide_7z")
-        if narrow:
-            artifacts.append("archive_standalone_bz2")
         if plain:
-            artifacts.append("archive_plain_tar_gz")
+            artifacts.append("archive_plain_zip")
         return tuple(artifacts)
     raise ValueError(f"unknown workload: {workload_id!r}")
 
@@ -998,33 +932,17 @@ def _workload_input_specs(workload_id):
         return specs
     if workload_id == "archive_single_7z":
         return [{"name": "heavy.7z", "artifact": "archive_wide_7z", "file": "wide.7z"}]
-    if workload_id == "archive_standalone_xz":
-        return [
-            {
-                "name": "heavy.xz",
-                "artifact": "archive_standalone_xz",
-                "file": "heavy.xz",
-            }
-        ]
-    if workload_id == "archive_standalone_bz2":
-        return [
-            {
-                "name": "heavy.bz2",
-                "artifact": "archive_standalone_bz2",
-                "file": "heavy.bz2",
-            }
-        ]
     if workload_id == "archive_single_thread":
         return [
             {
-                "name": f"plain_{index:02d}.tar.gz",
-                "artifact": "archive_plain_tar_gz",
-                "file": "plain.tar.gz",
+                "name": f"plain_{index:02d}.zip",
+                "artifact": "archive_plain_zip",
+                "file": "plain.zip",
             }
             for index in range(10)
         ]
     if workload_id in _MIXES:
-        wide, narrow, plain = _MIXES[workload_id]
+        wide, plain = _MIXES[workload_id]
         for index in range(wide):
             specs.append(
                 {
@@ -1033,20 +951,12 @@ def _workload_input_specs(workload_id):
                     "file": "wide.7z",
                 }
             )
-        for index in range(narrow):
-            specs.append(
-                {
-                    "name": f"narrow_{index:02d}.bz2",
-                    "artifact": "archive_standalone_bz2",
-                    "file": "heavy.bz2",
-                }
-            )
         for index in range(plain):
             specs.append(
                 {
-                    "name": f"plain_{index:02d}.tar.gz",
-                    "artifact": "archive_plain_tar_gz",
-                    "file": "plain.tar.gz",
+                    "name": f"plain_{index:02d}.zip",
+                    "artifact": "archive_plain_zip",
+                    "file": "plain.zip",
                 }
             )
         return specs
@@ -1077,7 +987,7 @@ def _definition_parts(workload_id):
             "moved": 90,
             "directories_cleaned": 15,
             "failed": 0,
-            "succeeded": 75,
+            "succeeded": 90,
             "warnings": {},
             "addon_directories": 75,
             "output_files": 75,
@@ -1135,23 +1045,16 @@ def _definition_parts(workload_id):
         counts = _archive_counts(workload_id)
         total = counts["archive_count"]
         extracted = (
-            counts["wide_7z"] * SEMIRAND_BYTES
-            + counts["narrow_bz2"] * SEMIRAND_BYTES
-            + counts["plain_tar_gz"] * PLAIN_BYTES
-            + counts["standalone_xz"] * SEMIRAND_BYTES
+            counts["wide_7z"] * SEMIRAND_BYTES + counts["plain_zip"] * PLAIN_BYTES
         )
         parameters = {
             "wide_7z": counts["wide_7z"],
-            "narrow_bz2": counts["narrow_bz2"],
-            "plain_tar_gz": counts["plain_tar_gz"],
-            "standalone_xz": counts["standalone_xz"],
+            "plain_zip": counts["plain_zip"],
             "archive_count": total,
             "wide_member_bytes": SEMIRAND_BYTES,
-            "narrow_member_bytes": SEMIRAND_BYTES,
             "plain_member_bytes": PLAIN_BYTES,
             "wide_compression": "lzma2",
-            "narrow_compression": "bzip2",
-            "plain_compression": "gzip",
+            "plain_compression": "deflate",
         }
         expected = {
             "found": total,
@@ -1163,7 +1066,6 @@ def _definition_parts(workload_id):
             "warnings": {},
             "output_files": total,
             "extracted_bytes": extracted,
-            "intermediate_tar_allowed": False,
         }
     return {
         "workload": workload_id,
@@ -1193,14 +1095,8 @@ def _archive_output_layout(workload_id):
         if name.endswith(".7z"):
             dirname = name[:-3]
             layout[dirname] = {"payload.bin": (SEMIRAND_BYTES, _semirand_sha256())}
-        elif name.endswith(".xz"):
-            dirname = name[:-3]
-            layout[dirname] = {dirname: (SEMIRAND_BYTES, _semirand_sha256())}
-        elif name.endswith(".bz2"):
+        elif name.endswith(".zip"):
             dirname = name[:-4]
-            layout[dirname] = {dirname: (SEMIRAND_BYTES, _semirand_sha256())}
-        elif name.endswith(".tar.gz"):
-            dirname = name[:-7]
             layout[dirname] = {"data.bin": (PLAIN_BYTES, _plain_sha256())}
         else:
             raise FixtureError(f"unexpected fixture input name: {name}")
@@ -1271,7 +1167,7 @@ def _workload_estimates(workload_id):
         output_bytes = sum(
             size for members in layout.values() for size, _sha256 in members.values()
         )
-        scratch_bytes = counts["plain_tar_gz"] * PLAIN_BYTES
+        scratch_bytes = counts["plain_zip"] * PLAIN_BYTES
     peak = input_bytes + output_bytes + scratch_bytes
     return {
         "input_files": len(specs),
@@ -2107,8 +2003,6 @@ def _validate_root_entries(work, allowed_names, problems):
             problems.add("failed", "failed_extracts_present", "Failed-Extracts")
         elif name.startswith("Extracted-Bin") and child.is_dir():
             problems.add("unexpected_output", "intermediate_bin_directory", name)
-        elif name.lower().endswith(".tar"):
-            problems.add("unexpected_output", "intermediate_tar_present", name)
         else:
             problems.add("unexpected_output", "unexpected_work_entry", name)
 
@@ -2262,10 +2156,7 @@ def _validate_archive_outputs(workload_id, work, problems):
             problems.add("failed", "failed_extracts_present", name)
             continue
         if name not in layout:
-            if name.lower().endswith(".tar"):
-                problems.add("unexpected_output", "intermediate_tar_present", name)
-            else:
-                problems.add("unexpected_output", "unexpected_work_entry", name)
+            problems.add("unexpected_output", "unexpected_work_entry", name)
             continue
         if not child.is_dir():
             problems.add("unexpected_output", "unexpected_output_type", name)
@@ -2279,17 +2170,7 @@ def _validate_archive_outputs(workload_id, work, problems):
             if child.is_dir():
                 problems.add("unexpected_output", "unexpected_output_directory", rel)
             elif child.name not in members:
-                if child.name.lower().endswith(".tar"):
-                    problems.add("unexpected_output", "intermediate_tar_present", rel)
-                else:
-                    problems.add("unexpected_output", "unexpected_output_file", rel)
-        for path in sorted(dir_path.rglob("*.tar")):
-            if path.is_file():
-                problems.add(
-                    "unexpected_output",
-                    "intermediate_tar_present",
-                    f"{dirname}/{path.relative_to(dir_path).as_posix()}",
-                )
+                problems.add("unexpected_output", "unexpected_output_file", rel)
         for filename, (size, sha256) in sorted(members.items()):
             path = dir_path / filename
             rel = f"{dirname}/{filename}"

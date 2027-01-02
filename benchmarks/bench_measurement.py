@@ -1,9 +1,9 @@
 """Process-tree measurement and environment metadata for concurrency benchmarks.
 
 Standard library only. Windows measures a Job Object created with the job-list
-process attribute. Linux and macOS use the RUSAGE_CHILDREN delta, which covers
-waited children and their waited descendants. Metrics that cannot be measured
-reliably are None, never zero.
+process attribute. Linux uses the RUSAGE_CHILDREN delta, which covers waited
+children and their waited descendants. Metrics that cannot be measured reliably
+are None, never zero.
 """
 
 import ctypes
@@ -738,24 +738,6 @@ def _run_posix(args, cwd, env, timeout_seconds):
     }
 
 
-def _capture_command(argv, timeout=5.0):
-    try:
-        completed = subprocess.run(
-            argv,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            errors="replace",
-            timeout=timeout,
-            check=False,
-        )
-    except OSError, subprocess.SubprocessError:
-        return None
-    if completed.returncode != 0:
-        return None
-    return completed.stdout
-
-
 def _windows_affinity(api):
     kernel32 = api.kernel32
     try:
@@ -864,10 +846,6 @@ def _posix_cpu_model():
                             return value
         except OSError:
             pass
-    elif sys.platform == "darwin":
-        output = _capture_command(["sysctl", "-n", "machdep.cpu.brand_string"])
-        if output and output.strip():
-            return output.strip()
     return platform.processor().strip() or None
 
 
@@ -954,15 +932,6 @@ def _physical_cores():
             return None
     if sys.platform.startswith("linux"):
         return _linux_physical_cores()
-    if sys.platform == "darwin":
-        output = _capture_command(["sysctl", "-n", "hw.physicalcpu"])
-        if output:
-            try:
-                value = int(output.strip())
-            except ValueError:
-                value = 0
-            if value > 0:
-                return value
     return None
 
 
@@ -996,15 +965,6 @@ def _memory_bytes():
                             return int(parts[1]) * 1024
         except OSError, ValueError:
             pass
-    if sys.platform == "darwin":
-        output = _capture_command(["sysctl", "-n", "hw.memsize"])
-        if output:
-            try:
-                value = int(output.strip())
-            except ValueError:
-                value = 0
-            if value > 0:
-                return value
     return None
 
 
@@ -1071,7 +1031,6 @@ def _collect_tool(name, tool_path):
     if name == "seven_zip" and exists:
         version = _seven_zip_version(path)
     else:
-        # fastgmad exposes no version flag or version banner.
         version = None
     return {"version": version, "sha256": sha256, "origin": origin}
 
@@ -1111,7 +1070,7 @@ def collect_environment(tool_paths, *, capacity=None, budget=None):
     else:
         cpu_model = _posix_cpu_model()
     tools = {}
-    for name in ("seven_zip", "fastgmad"):
+    for name in ("seven_zip", "sevenzip_bridge", "sevenzip_library", "fastgmad"):
         path = (tool_paths or {}).get(name)
         tools[name] = _collect_tool(name, path)
     return {

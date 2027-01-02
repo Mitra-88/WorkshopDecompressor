@@ -269,7 +269,7 @@ def render_help():
     )
     help_text.append("[2] Extract Archives: ", style="menu.label")
     help_text.append(
-        "unpacks .zip, .rar, .7z, .tar, .tar.gz, .tar.xz, .tar.bz2, .xz and .bz2 files into a folder named after each archive, with the same 'Leftover' and 'Failed-Extracts' handling.\n"
+        "unpacks .zip, .rar, and .7z files into a folder named after each archive, with the same 'Leftover' and 'Failed-Extracts' handling.\n"
     )
     help_text.append("[3] Help: ", style="menu.label")
     help_text.append("shows this guide.\n")

@@ -2,7 +2,10 @@ name: Build
 
 permissions:
   contents: read
-  actions: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 on:
   workflow_dispatch:
@@ -18,6 +21,11 @@ on:
       - 'benchmarks/**'
       - 'resources/**'
       - 'assets/**'
+      - '.cargo/**'
+      - '.gitmodules'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'third_party/**'
       - 'main.py'
       - 'pyproject.toml'
       - 'uv.lock'
@@ -34,6 +42,11 @@ on:
       - 'benchmarks/**'
       - 'resources/**'
       - 'assets/**'
+      - '.cargo/**'
+      - '.gitmodules'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'third_party/**'
       - 'main.py'
       - 'pyproject.toml'
       - 'uv.lock'
@@ -43,6 +56,7 @@ jobs:
   build-windows:
     name: Windows
     runs-on: windows-latest
+    timeout-minutes: 30
 
     steps:
       - name: Checkout code
@@ -101,7 +115,8 @@ jobs:
 
   build-linux:
     name: Linux
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
 
     steps:
       - name: Checkout code
@@ -153,63 +168,5 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: WorkshopDecompressor-${{ steps.sha.outputs.short_sha }}-Linux-x64
-          path: dist
-          compression-level: 9
-
-  build-macos:
-    name: macOS
-    runs-on: macos-latest
-
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v7
-        with:
-          submodules: recursive
-
-      - name: Install uv
-        run: |
-          curl -LsSf https://astral.sh/uv/install.sh | sh
-          mkdir -p ~/Library/Caches/uv
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-
-      - name: Install Python
-        run: uv python install 3.15
-
-      - name: Restore uv cache
-        uses: actions/cache@v4
-        with:
-          path: ~/Library/Caches/uv
-          key: ${{ runner.os }}-uv-${{ hashFiles('uv.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-uv-
-
-      - name: Install dependencies
-        run: uv sync --frozen
-
-      - name: Put the virtual environment on PATH
-        run: echo "$GITHUB_WORKSPACE/.venv/bin" >> "$GITHUB_PATH"
-
-      - name: Run fast tests
-        run: python scripts/run_fast_tests.py
-
-      - name: Get short SHA
-        id: sha
-        run: echo "short_sha=${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
-        shell: bash
-
-      - name: Write build commit
-        run: git rev-parse --short HEAD > build_commit.txt
-
-      - name: Freeze tool versions
-        run: python scripts/freeze_tool_versions.py
-
-      - name: Build with PyInstaller
-        run: |
-          pyinstaller --noconfirm --onefile --console --strip --name "WorkshopDecompressor" --clean --optimize "2" --add-data "build_commit.txt:." --add-data "build_tools.txt:." --add-data "build_date.txt:." --add-data "resources/bin/Darwin:resources/bin/Darwin"  --paths . "main.py"
-
-      - name: Upload artifact
-        uses: actions/upload-artifact@v7
-        with:
-          name: WorkshopDecompressor-${{ steps.sha.outputs.short_sha }}-macOS-ARM64
           path: dist
           compression-level: 9

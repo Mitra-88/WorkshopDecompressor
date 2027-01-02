@@ -157,23 +157,15 @@ class WindowsAffinityTests(unittest.TestCase):
 
 class ArchiveClassificationTests(unittest.TestCase):
     def test_uncapped_multithreaded_families(self):
-        for name in ("a.7z", "A.7Z", "b.tar.xz", "d.xz", "E.XZ"):
+        for name in ("a.7z", "A.7Z"):
             with self.subTest(name=name):
                 self.assertIsNone(utils.archive_thread_cap(name))
-                self.assertTrue(utils.archive_uses_threads(name))
-
-    def test_bzip2_families_are_capped_at_two_threads(self):
-        for name in ("c.tar.bz2", "f.bz2", "G.BZ2"):
-            with self.subTest(name=name):
-                self.assertEqual(utils.archive_thread_cap(name), 2)
                 self.assertTrue(utils.archive_uses_threads(name))
 
     def test_single_threaded_and_unknown_formats(self):
         for name in (
             "a.zip",
             "b.rar",
-            "c.tar",
-            "d.tar.gz",
             "e.bin",
             "f.unknown",
             "g.gz",
@@ -268,11 +260,11 @@ class PlanTests(unittest.TestCase):
         self.assert_plan_within_budget(plan, files, 10, 10, utils.archive_thread_cap)
 
     def test_single_threaded_formats_use_one_shared_pool_with_one_slot(self):
-        files = ["a.zip", "b.tar", "c.tar.gz", "d.rar", "e.bin", "f.unknown"]
+        files = ["a.zip", "d.rar", "e.bin", "f.unknown"]
         plan = utils.plan_extraction(files, 10, 10, utils.archive_thread_cap)
         self.assertEqual(plan.batches, [])
         self.assertEqual(plan.plain, files)
-        self.assertEqual(plan.workers, 6)
+        self.assertEqual(plan.workers, 4)
         self.assert_plan_within_budget(plan, files, 10, 10, utils.archive_thread_cap)
 
     def test_lone_wide_with_plain_files_packs_two_plain_jobs(self):
@@ -304,61 +296,10 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(plan.workers, 10)
         self.assert_plan_within_budget(plan, files, 10, 10, utils.archive_thread_cap)
 
-    def test_bzip2_gets_two_threads_and_packs_plain_jobs(self):
-        zips = [f"z{index}.zip" for index in range(8)]
-        files = ["data.bz2", *zips]
-        plan = utils.plan_extraction(files, 10, 10, utils.archive_thread_cap)
-        self.assertEqual(len(plan.batches), 1)
-        self.assertEqual(plan.batches[0][0], ("data.bz2", 2))
-        self.assertEqual(plan.batches[0][1:], [(name, 1) for name in zips])
-        self.assertEqual(slots(plan.batches[0]), 10)
-        self.assertEqual(plan.plain, [])
-        self.assert_plan_within_budget(plan, files, 10, 10, utils.archive_thread_cap)
-
-    def test_many_bzip2_archives_use_one_thread_each(self):
-        four = [f"a{index}.tar.bz2" for index in range(4)]
-        plan = utils.plan_extraction(four, 10, 10, utils.archive_thread_cap)
-        self.assertEqual(plan.batches, [[(name, 2) for name in four]])
-        self.assertEqual(slots(plan.batches[0]), 8)
-
-        six = [f"a{index}.bz2" for index in range(6)]
-        plan = utils.plan_extraction(six, 10, 10, utils.archive_thread_cap)
-        self.assertEqual(plan.batches, [[(name, 1) for name in six]])
-        self.assertEqual(slots(plan.batches[0]), 6)
-
-    def test_bzip2_wave_fills_spare_slots_with_wide_then_plain(self):
-        files = [
-            "w0.7z",
-            "w1.7z",
-            "b0.bz2",
-            "b1.bz2",
-            "p0.zip",
-            "p1.zip",
-            "p2.zip",
-            "p3.zip",
-        ]
-        plan = utils.plan_extraction(files, 10, 10, utils.archive_thread_cap)
-        self.assertEqual(len(plan.batches), 1)
-        self.assertEqual(
-            plan.batches[0],
-            [
-                ("b0.bz2", 2),
-                ("b1.bz2", 2),
-                ("w0.7z", 2),
-                ("w1.7z", 2),
-                ("p0.zip", 1),
-                ("p1.zip", 1),
-            ],
-        )
-        self.assertEqual(slots(plan.batches[0]), 10)
-        self.assertEqual(plan.plain, ["p2.zip", "p3.zip"])
-        self.assertEqual(plan.workers, 2)
-        self.assert_plan_within_budget(plan, files, 10, 10, utils.archive_thread_cap)
-
     def test_budget_of_one_serializes_everything(self):
-        files = ["a.7z", "b.zip", "c.tar.xz"]
+        files = ["a.7z", "b.zip", "c.7z"]
         plan = utils.plan_extraction(files, 10, 1, utils.archive_thread_cap)
-        self.assertEqual(plan.batches, [[("a.7z", 1)], [("c.tar.xz", 1)]])
+        self.assertEqual(plan.batches, [[("a.7z", 1)], [("c.7z", 1)]])
         self.assertEqual(plan.plain, ["b.zip"])
         self.assertEqual(plan.workers, 1)
         self.assert_plan_within_budget(plan, files, 10, 1, utils.archive_thread_cap)
@@ -396,11 +337,7 @@ class PlanTests(unittest.TestCase):
             for max_workers in (10, 16):
                 files = (
                     [f"m{index}.7z" for index in range(7)]
-                    + [f"x{index}.tar.xz" for index in range(3)]
-                    + [f"b{index}.tar.bz2" for index in range(4)]
-                    + [f"n{index}.bz2" for index in range(3)]
                     + [f"s{index}.zip" for index in range(12)]
-                    + [f"t{index}.tar.gz" for index in range(5)]
                     + [f"u{index}.rar" for index in range(3)]
                 )
                 plan = utils.plan_extraction(
@@ -647,7 +584,7 @@ class RegressionConcurrencyTests(unittest.TestCase):
         self.assertEqual(len(plan.plain), 1)
 
     def test_unique_name_is_case_insensitive_on_case_insensitive_platforms(self):
-        if platform.system() not in ("Windows", "Darwin"):
+        if platform.system() != "Windows":
             self.skipTest("case-insensitive filesystem test")
         first = utils.unique_name(Path("Foo"))
         second = utils.unique_name(Path("foo"))

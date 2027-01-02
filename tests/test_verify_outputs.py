@@ -390,10 +390,6 @@ class ArchiveAuditTests(unittest.TestCase):
         result = audit_archive_output(report, self.root)
         self.assertIn("data_after_end", [p.code for p in result.failures])
 
-        result = audit_archive_output(report, self.root, allow_data_after_end=True)
-        self.assertEqual([p.code for p in result.failures], [])
-        self.assertIn("data_after_end", [p.code for p in result.warnings])
-
     def test_fatal_operation_results_fail(self):
         for op_result, op_code in (
             ("crc_error", 3),
@@ -459,8 +455,10 @@ class ArchiveAuditTests(unittest.TestCase):
         )
         result = audit_archive_output(report, self.root)
         self.assertEqual(codes(result), ([], []))
+        (self.root / "dir").rmdir()
 
         link = self.root / "link"
+        bad_link = self.root / "badlink"
         try:
             os.symlink("a.txt", link)
         except OSError, NotImplementedError:
@@ -483,13 +481,17 @@ class ArchiveAuditTests(unittest.TestCase):
         result = audit_archive_output(report, self.root)
         self.assertEqual(codes(result), ([], []))
 
+        try:
+            os.symlink("../outside", bad_link)
+        except OSError, NotImplementedError:
+            self.skipTest("symlinks are not available on this platform")
         report = archive_report(
             [
                 self._entry(),
                 self._entry(
                     index=1,
-                    path="link",
-                    output="link",
+                    path="badlink",
+                    output="badlink",
                     kind="symlink",
                     size=None,
                     crc_expected=None,

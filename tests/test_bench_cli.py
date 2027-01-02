@@ -136,6 +136,26 @@ class CliArgumentTests(unittest.TestCase):
                 "requires --compare",
             ),
             (["--fail-on-regression"], "requires --compare"),
+            (
+                [
+                    "--output",
+                    str(self.tmp / "same.json"),
+                    "--update-baseline",
+                    str(self.tmp / "same.json"),
+                ],
+                "must not overwrite",
+            ),
+            (
+                [
+                    "--output",
+                    str(self.tmp / "both.json"),
+                    "--comparison-output",
+                    str(self.tmp / "both.json"),
+                    "--compare",
+                    str(self.tmp / "baseline.json"),
+                ],
+                "must not share",
+            ),
         )
         with mock.patch.object(cli.bench_fixtures, "ensure_fixtures") as ensure:
             for args, message in cases:
@@ -449,9 +469,9 @@ class CliFlowTests(unittest.TestCase):
         with self._patched_environment(self._fake_run_sample()):
             code, _out, err = run_cli(["--profile", "full"])
         self.assertEqual(code, 0, err)
-        self.assertEqual(len(self.calls), 16 * 5)
-        self.assertEqual([call["attempt"] for call in self.calls[:16]], [0] * 16)
-        self.assertEqual([call["attempt"] for call in self.calls[-16:]], [4] * 16)
+        self.assertEqual(len(self.calls), 14 * 5)
+        self.assertEqual([call["attempt"] for call in self.calls[:14]], [0] * 14)
+        self.assertEqual([call["attempt"] for call in self.calls[-14:]], [4] * 14)
 
     def test_targeted_cases_default_to_five_repeats_and_allow_override(self):
         with self._patched_environment(self._fake_run_sample()):

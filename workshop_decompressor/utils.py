@@ -4,10 +4,8 @@ import platform
 import stat
 import struct
 import sys
-import tarfile
 import tempfile
 import threading
-import unicodedata
 import zlib
 from collections import deque
 from datetime import datetime
@@ -64,10 +62,7 @@ def env_flag(name):
 
 
 def _path_key(path):
-    key = os.path.normcase(os.path.abspath(path))
-    if platform.system() == "Darwin":
-        key = unicodedata.normalize("NFD", key).casefold()
-    return key
+    return os.path.normcase(os.path.abspath(path))
 
 
 def _path_is_within(path, root_keys):
@@ -81,8 +76,6 @@ def _path_is_within(path, root_keys):
 def _directory_name_key(name):
     if platform.system() == "Windows":
         return name.rstrip(". ").casefold()
-    if platform.system() == "Darwin":
-        return name.casefold()
     return name
 
 
@@ -255,9 +248,7 @@ python_version = platform.python_version()
 tool_versions = _tool_versions()
 
 
-MULTITHREADED_ARCHIVE_SUFFIXES = (".7z", ".xz", ".tar.xz")
-LIMITED_ARCHIVE_SUFFIXES = (".bz2", ".tar.bz2")
-LIMITED_ARCHIVE_THREADS = 2
+MULTITHREADED_ARCHIVE_SUFFIXES = (".7z",)
 ERROR_INSUFFICIENT_BUFFER = 122
 
 
@@ -351,8 +342,6 @@ def archive_thread_cap(archive_path):
     name = Path(archive_path).name.lower()
     if name.endswith(MULTITHREADED_ARCHIVE_SUFFIXES):
         return None
-    if name.endswith(LIMITED_ARCHIVE_SUFFIXES):
-        return LIMITED_ARCHIVE_THREADS
     return 1
 
 
@@ -375,31 +364,14 @@ def plan_extraction(files, max_workers, budget, thread_cap=None):
         return StagePlan([], files, max(1, workers))
 
     wide = deque()
-    narrow = deque()
     plain = deque()
     for file in files:
-        cap = thread_cap(file)
-        if cap is None:
+        if thread_cap(file) is None:
             wide.append(file)
-        elif cap > 1:
-            narrow.append(file)
         else:
             plain.append(file)
 
     batches = []
-    while narrow:
-        count = min(len(narrow), max_workers, budget)
-        threads = max(1, min(LIMITED_ARCHIVE_THREADS, budget // count))
-        items = [(narrow.popleft(), threads) for _ in range(count)]
-        used = count * threads
-        while wide and len(items) < max_workers and budget - used >= 2:
-            items.append((wide.popleft(), 2))
-            used += 2
-        while plain and len(items) < max_workers and budget - used > 0:
-            items.append((plain.popleft(), 1))
-            used += 1
-        batches.append(items)
-
     while wide:
         if plain and len(wide) >= 2 and budget >= 2 and max_workers >= 2:
             count = 2
@@ -467,38 +439,18 @@ def log_extraction_plan(logger, label, plan, capacity, budget):
         )
 
 
-def _single_inner_tar(output_dir):
-    entries = list(output_dir.iterdir())
-    if (
-        len(entries) == 1
-        and entries[0].is_file()
-        and entries[0].name.lower().endswith(".tar")
-    ):
-        return entries[0]
-    return None
-
-
-def _tar_has_end_marker(tar_path, end_offset):
-    try:
-        total = Path(tar_path).stat().st_size
-        if end_offset % 512 or total - end_offset < 1024:
-            return False
-        with open(tar_path, "rb") as tar:
-            tar.seek(end_offset)
-            return tar.read(1024) == b"\x00" * 1024
-    except OSError:
+def _symlink_target_is_safe(output_root, base, target):
+    if not target or "\x00" in target:
         return False
-
-
-def _tar_link_is_safe(output_root, base, target):
-    if not target or target.startswith(("/", "\\")):
+    windows = platform.system() == "Windows"
+    if target.startswith("/") or (windows and target.startswith("\\")):
         return False
     try:
         target_path = Path(target)
-        if target_path.is_absolute() or target_path.drive:
+        if target_path.is_absolute() or (windows and target_path.drive):
             return False
         return (base / target_path).resolve().is_relative_to(output_root)
-    except OSError:
+    except OSError, ValueError:
         return False
 
 
@@ -506,10 +458,17 @@ _WINDOWS_INVALID_NAME_CHARS = frozenset('<>:"\\|?*')
 _WINDOWS_RESERVED_STEMS = frozenset({"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"})
 
 
-def _windows_7zip_sanitizes_name(name):
-    if platform.system() != "Windows":
-        return False
+def _sevenzip_sanitizes_name(name):
+    if "\x00" in name:
+        return True
+    if platform.system() != "Windows" and "\\" in name:
+        return True
+    windows = platform.system() == "Windows"
     for component in name.replace("\\", "/").split("/"):
+        if component in ("", ".", ".."):
+            return True
+        if not windows:
+            continue
         if any(ord(ch) < 32 or ch in _WINDOWS_INVALID_NAME_CHARS for ch in component):
             return True
         if component.endswith((".", " ")):
@@ -520,131 +479,6 @@ def _windows_7zip_sanitizes_name(name):
         if base[:3] in {"COM", "LPT"} and base[3:] in set("123456789¹²³"):
             return True
     return False
-
-
-def _path_is_symlink(path):
-    try:
-        return path.is_symlink() or path.is_junction()
-    except OSError:
-        return False
-
-
-def _tar_member_path(output_root, name):
-    candidate = Path(name)
-    if candidate.is_absolute() or candidate.drive or name.startswith(("/", "\\")):
-        return None
-    try:
-        extracted = Path(os.path.normpath(os.path.join(output_root, name)))
-    except OSError, ValueError:
-        return None
-    return extracted if extracted.is_relative_to(output_root) else None
-
-
-def _tar_has_members(tar_path):
-    try:
-        with tarfile.open(tar_path, "r:") as archive:
-            while (member := archive.next()) is not None:
-                _check_cancelled()
-                if Path(member.name).parts:
-                    return True
-            return False
-    except OSError, tarfile.TarError, EOFError, ValueError, IndexError:
-        return True
-
-
-def _tar_is_complete(tar_path, output_dir):
-    _check_cancelled()
-    output_root = Path(output_dir).resolve()
-    members = []
-    try:
-        with tarfile.open(tar_path, "r:") as archive:
-            while (member := archive.next()) is not None:
-                _check_cancelled()
-                members.append(member)
-            end_offset = archive.offset
-    except OSError, tarfile.TarError, EOFError, ValueError, IndexError:
-        return False
-    if not _tar_has_end_marker(tar_path, end_offset):
-        return False
-
-    resolved = []
-    last_occurrence = {}
-    for member in members:
-        _check_cancelled()
-        if not member.name:
-            return False
-        extracted = _tar_member_path(output_root, member.name)
-        if extracted is None:
-            return False
-        if extracted != output_root:
-            try:
-                if not extracted.parent.resolve().is_relative_to(output_root):
-                    return False
-            except OSError:
-                return False
-        resolved.append(extracted)
-        last_occurrence[_path_key(extracted)] = member
-
-    for member, extracted in zip(members, resolved):
-        _check_cancelled()
-        key = _path_key(extracted)
-        is_last = last_occurrence[key] is member
-        sanitized = _windows_7zip_sanitizes_name(member.name)
-        if member.issym():
-            try:
-                base = extracted.parent.resolve()
-            except OSError:
-                return False
-            if not _tar_link_is_safe(output_root, base, member.linkname):
-                return False
-            if sanitized or not is_last:
-                continue
-            try:
-                if not extracted.is_symlink():
-                    return False
-                if not _tar_link_is_safe(output_root, base, os.readlink(extracted)):
-                    return False
-            except OSError:
-                return False
-        elif member.islnk():
-            target = _tar_member_path(output_root, member.linkname)
-            if target is None:
-                return False
-            if not _tar_link_is_safe(output_root, output_root, member.linkname):
-                return False
-            if sanitized or not is_last:
-                continue
-            try:
-                if not target.exists() or not extracted.exists():
-                    return False
-            except OSError:
-                return False
-        elif not is_last or sanitized:
-            continue
-        elif member.isfile():
-            try:
-                if (
-                    not extracted.is_file()
-                    or extracted.is_symlink()
-                    or extracted.stat().st_size != member.size
-                ):
-                    return False
-            except OSError:
-                return False
-        elif member.isdir():
-            try:
-                if not extracted.is_dir() or extracted.is_symlink():
-                    return False
-            except OSError:
-                return False
-
-    return True
-
-
-def _tar_failure_reason(where):
-    if where == "inner":
-        return "The archive is damaged or incomplete: the tar file inside it is missing data."
-    return "The tar file is damaged or incomplete: some file data is missing."
 
 
 def sevenzip_warning_text(kind, message):
@@ -798,7 +632,7 @@ def _zip_streamed_stored(archive, total, start):
     read_pos = start
     pending = b""
     data_hash = 0
-    saw_signature = False
+    saw_size_mismatch = False
 
     while read_pos < total:
         _check_cancelled()
@@ -815,7 +649,6 @@ def _zip_streamed_stored(archive, total, start):
             index = buffer.find(_ZIP_DESCRIPTOR, search_from)
             if index < 0:
                 break
-            saw_signature = True
             if index > prefix_pos:
                 prefix_hash = zlib.crc32(buffer[prefix_pos:index], prefix_hash)
                 prefix_pos = index
@@ -833,8 +666,10 @@ def _zip_streamed_stored(archive, total, start):
                     continue
                 fmt = "<IQQ" if zip64 else "<III"
                 crc, csize, usize = struct.unpack_from(fmt, descriptor)
-                if crc == candidate_hash and csize == data_len and usize == data_len:
-                    return "ok", candidate + 4 + size, data_len
+                if csize == data_len and usize == data_len:
+                    if crc == candidate_hash:
+                        return "ok", candidate + 4 + size, data_len
+                    saw_size_mismatch = True
             search_from = index + 1
 
         read_pos += len(chunk)
@@ -845,7 +680,7 @@ def _zip_streamed_stored(archive, total, start):
         else:
             pending = buffer
 
-    if saw_signature:
+    if saw_size_mismatch:
         return "bad", 0, 0
     return "fallback", 0, 0
 
@@ -856,7 +691,7 @@ def _zip_verdict(zip_path, output_dir):
         total = Path(zip_path).stat().st_size
         with open(zip_path, "rb") as archive:
             return _zip_scan(archive, total, Path(output_dir).resolve())
-    except OSError:
+    except OSError, ValueError:
         return None
 
 
@@ -976,7 +811,7 @@ def _zip_scan(archive, total, output_root):
             _check_cancelled()
             try:
                 metadata = extracted.lstat()
-            except OSError:
+            except OSError, ValueError:
                 complete = False
             else:
                 if stat.S_ISLNK(metadata.st_mode):
@@ -984,10 +819,10 @@ def _zip_scan(archive, total, output_root):
                     if complete:
                         try:
                             target = os.readlink(extracted)
-                            complete = _tar_link_is_safe(
+                            complete = _symlink_target_is_safe(
                                 output_root, extracted.parent.resolve(), target
                             )
-                        except OSError:
+                        except OSError, ValueError:
                             complete = False
                 else:
                     complete = (
@@ -1112,12 +947,12 @@ def _zip_scan(archive, total, output_root):
 
             next_offset = data_start + csize
 
-        if not name.endswith("/") and not _windows_7zip_sanitizes_name(name):
+        if not name.endswith("/") and not _sevenzip_sanitizes_name(name):
             try:
                 candidate = Path(output_root) / name
                 extracted = candidate.parent.resolve() / candidate.name
                 inside = extracted.is_relative_to(output_root)
-            except OSError:
+            except OSError, ValueError:
                 return None
 
             if not inside:
@@ -1132,17 +967,7 @@ def _zip_scan(archive, total, output_root):
     return _finish()
 
 
-def _zip_warning_kind(messages):
-    lowered = messages.lower()
-
-    if "crc" in lowered:
-        return "checksum"
-    if "unexpected end" in lowered or "end of archive" in lowered:
-        return "truncated"
-    return "verified"
-
-
-def _run_bridge_once(bridge_path, archive_path, output_dir, threads=1, *, audit=True):
+def _run_bridge_once(bridge_path, archive_path, output_dir, threads=1):
     archive_path = Path(archive_path).resolve()
     output_dir = Path(output_dir).resolve()
     with tempfile.TemporaryDirectory(prefix="wd-7zbridge-report-") as report_dir:
@@ -1162,7 +987,7 @@ def _run_bridge_once(bridge_path, archive_path, output_dir, threads=1, *, audit=
         except TypeError, ValueError:
             thread_count = 1
         if thread_count > 0:
-            command += ["--threads", str(thread_count)]
+            command += ["--threads", str(min(thread_count, 1024))]
         try:
             result = run_tracked(
                 command,
@@ -1193,7 +1018,7 @@ def _run_bridge_once(bridge_path, archive_path, output_dir, threads=1, *, audit=
                 result.returncode,
                 f"7zbridge did not write a valid extraction report. {exc}",
             )
-    verification = audit_archive_output(report, output_dir) if audit else None
+    verification = audit_archive_output(report, output_dir)
     return report, verification, result.returncode, None
 
 
@@ -1219,105 +1044,18 @@ def _bridge_outcome(report, verification, returncode):
     return True, "warning", returncode, message
 
 
-def _compound_first_pass_failure(report):
-    if report.open.result != "ok":
-        return report.open.message or "the archive could not be opened"
-    severe = [flag for flag in report.open.error_flags if flag != "unexpected_end"]
-    if severe:
-        return "archive open errors: " + ", ".join(severe)
-    for entry in report.entries:
-        if not entry.write_ok:
-            return entry.reason or f"could not write {entry.path}"
-        if entry.op_result not in ("ok", "unexpected_end"):
-            return entry.reason or f"{entry.path} failed with {entry.op_result}"
-    return None
-
-
-def _compound_first_pass_warned(report):
-    if report.archive_status == "warning":
-        return True
-    if report.open.warning_flags or report.open.error_flags:
-        return True
-    return any(
-        entry.op_result in ("unexpected_end", "data_after_end")
-        for entry in report.entries
-    )
-
-
-def _extract_compound_tar_bridge(
-    bridge_path, archive_path, output_dir, inner_tar, report, returncode, threads
-):
-    first_failure = _compound_first_pass_failure(report)
-    if first_failure:
-        return (
-            False,
-            None,
-            returncode,
-            f"7zbridge could not extract it. Details: {first_failure}",
-        )
-    with tempfile.TemporaryDirectory(prefix="wd-inner-tar-") as temp_dir:
-        staged_tar = Path(temp_dir) / inner_tar.name
-        move(inner_tar, staged_tar)
-        inner_report, inner_verification, inner_code, process_error = _run_bridge_once(
-            bridge_path, staged_tar, output_dir, threads
-        )
-        _check_cancelled()
-        if process_error:
-            return False, None, inner_code, process_error
-        if not _tar_is_complete(staged_tar, output_dir):
-            return False, None, inner_code, _tar_failure_reason("inner")
-        if inner_verification.failures:
-            return (
-                False,
-                None,
-                inner_code,
-                _bridge_failure_text(inner_verification.failures),
-            )
-        inner_ok, inner_kind, _inner_code, inner_message = _bridge_outcome(
-            inner_report, inner_verification, inner_code
-        )
-        if not inner_ok:
-            return False, None, inner_code, inner_message
-        if inner_kind is None and not _compound_first_pass_warned(report):
-            return True, None, 0, ""
-        if inner_kind is not None:
-            return True, inner_kind, inner_code, inner_message
-        return True, "truncated", returncode, ""
-
-
 def run_sevenzip_extraction(seven_zip_path, archive_path, output_dir, threads=1):
     _check_cancelled()
     output_dir = Path(output_dir)
     archive_path = Path(archive_path)
-    name = archive_path.name.lower()
-    compound_tar = name.endswith((".tar.gz", ".tar.xz", ".tar.bz2"))
-
     report, verification, returncode, process_error = _run_bridge_once(
-        seven_zip_path, archive_path, output_dir, threads, audit=not compound_tar
+        seven_zip_path, archive_path, output_dir, threads
     )
     _check_cancelled()
     if process_error:
         return False, None, returncode, process_error
 
-    if compound_tar:
-        inner_tar = _single_inner_tar(output_dir)
-        if inner_tar is not None:
-            return _extract_compound_tar_bridge(
-                seven_zip_path,
-                archive_path,
-                output_dir,
-                inner_tar,
-                report,
-                returncode,
-                threads,
-            )
-        verification = audit_archive_output(report, output_dir)
-        return _bridge_outcome(report, verification, returncode)
-
-    if name.endswith(".tar"):
-        if not _tar_is_complete(archive_path, output_dir):
-            return False, None, returncode, _tar_failure_reason("tar")
-    elif name.endswith(".zip"):
+    if archive_path.name.lower().endswith(".zip"):
         zip_result = _zip_verdict(archive_path, output_dir)
         if zip_result is not None:
             state, reason = zip_result
@@ -1404,25 +1142,13 @@ def get_system_info() -> str:
         except AttributeError, OSError:
             return join_parts(system, platform.release(), arch)
 
-    if system == "Darwin":
-        mac_version, *_ = platform.mac_ver()
-        if mac_version:
-            return join_parts("macOS", mac_version, arch)
-        return join_parts("macOS", f"(Darwin {platform.release()})", arch)
-
     return join_parts(system, platform.release(), arch)
 
 
 _UNIQUE_NAME_SUFFIXES = (
-    ".tar.gz",
-    ".tar.xz",
-    ".tar.bz2",
     ".zip",
     ".rar",
     ".7z",
-    ".tar",
-    ".xz",
-    ".bz2",
     ".gma",
     ".bin",
 )

@@ -1,5 +1,6 @@
 import contextlib
 import hashlib
+import io
 import json
 import lzma
 import platform
@@ -8,6 +9,7 @@ import shutil
 import struct
 import tempfile
 import unittest
+import zipfile
 import zlib
 from pathlib import Path
 from unittest import mock
@@ -26,8 +28,6 @@ FULL_WORKLOADS = (
     "fastgmad_multi",
     "archive_single_7z",
     "archive_multi_7z",
-    "archive_standalone_xz",
-    "archive_standalone_bz2",
     "archive_single_thread",
     "archive_mixed",
     "mix_4_0_2",
@@ -110,15 +110,15 @@ class WorkloadSelectionTests(unittest.TestCase):
 
     def test_mix_workload_definitions_preserve_reported_combinations(self):
         expected = {
-            "archive_multi_7z": (4, 0, 0),
-            "archive_mixed": (4, 0, 10),
-            "mix_4_0_2": (4, 0, 2),
-            "mix_0_2_6": (0, 2, 6),
-            "mix_0_4_10": (0, 4, 10),
-            "mix_2_2_10": (2, 2, 10),
-            "mix_4_2_6": (4, 2, 6),
-            "mix_4_4_4": (4, 4, 4),
-            "mix_1_1_8": (1, 1, 8),
+            "archive_multi_7z": (4, 0),
+            "archive_mixed": (4, 10),
+            "mix_4_0_2": (4, 2),
+            "mix_0_2_6": (0, 8),
+            "mix_0_4_10": (0, 14),
+            "mix_2_2_10": (2, 12),
+            "mix_4_2_6": (4, 8),
+            "mix_4_4_4": (4, 8),
+            "mix_1_1_8": (1, 9),
         }
         for workload, counts in expected.items():
             with self.subTest(workload=workload):
@@ -530,12 +530,7 @@ class FixtureDeterminismTests(unittest.TestCase):
             self.skipTest("bundled 7zz unavailable for this platform")
         with tiny_recipe():
             seven_info = bench_fixtures._seven_zip_info(tools)
-            for artifact_id in (
-                "archive_wide_7z",
-                "archive_standalone_xz",
-                "archive_standalone_bz2",
-                "archive_plain_tar_gz",
-            ):
+            for artifact_id in ("archive_wide_7z", "archive_plain_zip"):
                 with self.subTest(artifact_id=artifact_id):
                     dir_a = self.tmp / f"{artifact_id}-a"
                     dir_b = self.tmp / f"{artifact_id}-b"
@@ -555,19 +550,11 @@ class FixtureDeterminismTests(unittest.TestCase):
                     self.assertEqual(
                         hashlib.sha256(bytes_a).hexdigest(), record["sha256"]
                     )
-                    if artifact_id == "archive_plain_tar_gz":
-                        self.assertEqual(bytes_a[4:8], b"\x00\x00\x00\x00")
-                        import io
-                        import tarfile
-
-                        with tarfile.open(
-                            fileobj=io.BytesIO(bytes_a), mode="r:gz"
-                        ) as archive:
-                            member = archive.getmember("data.bin")
-                            self.assertEqual(member.mtime, bench_fixtures.FIXED_MTIME)
-                            self.assertEqual(member.uid, 0)
-                            self.assertEqual(member.gid, 0)
-                            payload = archive.extractfile(member).read()
+                    if artifact_id == "archive_plain_zip":
+                        with zipfile.ZipFile(io.BytesIO(bytes_a)) as archive:
+                            info = archive.getinfo("data.bin")
+                            self.assertEqual(info.date_time, (2000, 1, 1, 0, 0, 0))
+                            payload = archive.read("data.bin")
                         self.assertEqual(
                             hashlib.sha256(payload).hexdigest(),
                             bench_fixtures._plain_sha256(),
@@ -627,7 +614,7 @@ class FixtureCacheAndManifestTests(unittest.TestCase):
             result = bench_fixtures.ensure_fixtures(cache, ["mix_4_0_2"], self.tools)
             self.assertEqual(
                 result["artifact_status"],
-                {"archive_wide_7z": "generated", "archive_plain_tar_gz": "generated"},
+                {"archive_wide_7z": "generated", "archive_plain_zip": "generated"},
             )
             manifest_path = cache / "manifest.json"
             self.assertTrue(manifest_path.is_file())
@@ -635,7 +622,7 @@ class FixtureCacheAndManifestTests(unittest.TestCase):
             self.assertEqual(document["schema_version"], bench_fixtures.SCHEMA_VERSION)
             self.assertEqual(document["recipe_version"], bench_fixtures.RECIPE_VERSION)
             self.assertEqual(
-                set(document["artifacts"]), {"archive_wide_7z", "archive_plain_tar_gz"}
+                set(document["artifacts"]), {"archive_wide_7z", "archive_plain_zip"}
             )
             self.assertEqual(self._has_staging_leftovers(cache), [])
             for artifact_id in document["artifacts"]:
@@ -644,7 +631,7 @@ class FixtureCacheAndManifestTests(unittest.TestCase):
             reused = bench_fixtures.ensure_fixtures(cache, ["mix_4_0_2"], self.tools)
             self.assertEqual(
                 reused["artifact_status"],
-                {"archive_wide_7z": "reused", "archive_plain_tar_gz": "reused"},
+                {"archive_wide_7z": "reused", "archive_plain_zip": "reused"},
             )
             self.assertEqual(manifest_path.read_bytes(), manifest_bytes)
             self.assertEqual(self._has_staging_leftovers(cache), [])
@@ -662,7 +649,7 @@ class FixtureCacheAndManifestTests(unittest.TestCase):
                 self.assertIn(key, manifest)
             self.assertRegex(manifest["tree_sha256"], r"^[0-9a-f]{64}$")
             self.assertEqual(
-                manifest["artifact_names"], ["archive_plain_tar_gz", "archive_wide_7z"]
+                manifest["artifact_names"], ["archive_plain_zip", "archive_wide_7z"]
             )
             self.assertEqual(
                 manifest["definition_sha256"],
@@ -673,7 +660,7 @@ class FixtureCacheAndManifestTests(unittest.TestCase):
                 names,
                 sorted(
                     [f"wide_{i:02d}.7z" for i in range(4)]
-                    + [f"plain_{i:02d}.tar.gz" for i in range(2)]
+                    + [f"plain_{i:02d}.zip" for i in range(2)]
                 ),
             )
             self.assertEqual(

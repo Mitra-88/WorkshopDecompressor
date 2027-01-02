@@ -27,6 +27,7 @@ import subprocess
 import sys
 import tempfile
 import traceback
+import types
 import uuid
 from datetime import UTC, datetime
 from pathlib import Path
@@ -53,8 +54,11 @@ def binary_path(name):
 
 
 def _tool_paths():
+    base = PROJECT / "resources" / "bin" / platform.system()
     return {
         "seven_zip": str(binary_path("7zz")),
+        "sevenzip_bridge": str(binary_path("7zbridge")),
+        "sevenzip_library": str(base / ("7z.dll" if WINDOWS else "7z.so")),
         "fastgmad": str(binary_path("fastgmad")),
     }
 
@@ -105,14 +109,22 @@ def _load_core_utils(core_dir):
     utils_path = Path(core_dir) / "utils.py"
     if not utils_path.is_file():
         return None
-    module_name = f"_wd_bench_core_utils_{uuid.uuid4().hex}"
+    package_name = f"_wd_bench_core_{uuid.uuid4().hex}"
+    package = types.ModuleType(package_name)
+    package.__path__ = [str(Path(core_dir).resolve())]
+    package.__package__ = package_name
+    module_name = f"{package_name}.utils"
     spec = importlib.util.spec_from_file_location(module_name, utils_path)
     if spec is None or spec.loader is None:
         return None
     module = importlib.util.module_from_spec(spec)
+    sys.modules[package_name] = package
     try:
+        sys.modules[module_name] = module
         spec.loader.exec_module(module)
     except Exception:  # noqa: BLE001
+        sys.modules.pop(module_name, None)
+        sys.modules.pop(package_name, None)
         return None
     return module
 
@@ -753,18 +765,42 @@ def _load_existing_baseline(path):
     return bench_regression.validate_baseline(data)
 
 
+def _resolved_path_key(value):
+    return os.path.normcase(str(Path(value).resolve()))
+
+
 def _validate_output_targets(args):
-    for option, value in (
-        ("--output", args.output),
-        ("--comparison-output", args.comparison_output),
-    ):
-        if not value:
-            continue
+    outputs = [
+        (option, value)
+        for option, value in (
+            ("--output", args.output),
+            ("--comparison-output", args.comparison_output),
+        )
+        if value
+    ]
+    inputs = [
+        (option, value)
+        for option, value in (
+            ("--compare", args.compare),
+            ("--update-baseline", args.update_baseline),
+            ("--policy", args.policy),
+        )
+        if value
+    ]
+    seen = {}
+    for option, value in outputs:
         target = Path(value)
         if target.exists() and target.is_dir():
             return f"{option} must name a file, not a directory: {target}"
         if not target.parent.exists():
             return f"{option} parent directory does not exist: {target.parent}"
+        key = _resolved_path_key(target)
+        for input_option, input_value in inputs:
+            if key == _resolved_path_key(input_value):
+                return f"{option} must not overwrite {input_option}: {target}"
+        if key in seen:
+            return f"{option} must not share a path with {seen[key]}: {target}"
+        seen[key] = option
     if args.comparison_output and not args.compare:
         return "--comparison-output requires --compare"
     if args.fail_on_regression and not args.compare:
@@ -790,8 +826,14 @@ def _build_report(
         "attempted": len(samples),
         "valid": sum(1 for sample in samples if sample["valid"]),
         "invalid": sum(1 for sample in samples if not sample["valid"]),
+        "correctness_failures": sum(
+            1
+            for sample in samples
+            if bench_regression._is_correctness_failure_status(
+                sample.get("correctness_status")
+            )
+        ),
     }
-    totals["correctness_failures"] = totals["invalid"]
     return {
         "schema_version": SCHEMA_VERSION,
         "kind": "benchmark_run",

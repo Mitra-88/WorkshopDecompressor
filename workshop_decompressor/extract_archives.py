@@ -36,19 +36,7 @@ logger = logging.getLogger("workshop.archives")
 
 MAX_WORKERS = 10
 
-ARCHIVE_EXTENSIONS = frozenset(
-    {
-        ".zip",
-        ".rar",
-        ".7z",
-        ".tar",
-        ".tar.gz",
-        ".tar.xz",
-        ".tar.bz2",
-        ".xz",
-        ".bz2",
-    }
-)
+ARCHIVE_EXTENSIONS = frozenset({".zip", ".rar", ".7z"})
 
 ARCHIVE_WARNING_LINES = (
     "Archive extraction modifies files.",
@@ -69,14 +57,7 @@ def _log_archive_failure(outcome):
 
 
 def _get_archive_extension(filename):
-    path = Path(filename)
-    name_lower = path.name.lower()
-
-    for compound_ext in [".tar.gz", ".tar.xz", ".tar.bz2"]:
-        if name_lower.endswith(compound_ext):
-            return compound_ext
-
-    return path.suffix.lower()
+    return Path(filename).suffix.lower()
 
 
 def find_archives(start_dir="."):

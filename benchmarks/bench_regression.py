@@ -804,7 +804,7 @@ def _validate_environment(environment):
     tools = _require_mapping(
         _require_field(environment, "tools", "environment"), "environment.tools"
     )
-    for tool in ("seven_zip", "fastgmad"):
+    for tool in ("seven_zip", "sevenzip_bridge", "sevenzip_library", "fastgmad"):
         path = f"environment.tools.{tool}"
         info = _require_mapping(_require_field(tools, tool, "environment.tools"), path)
         _require_nonempty_str(info.get("version"), f"{path}.version", allow_none=True)
@@ -1065,7 +1065,7 @@ def validate_run_report(report):
         sample_workloads.add(sample["workload"])
     _validate_aggregates(report["aggregates"], sample_workloads)
     totals = _require_mapping(report["totals"], "totals")
-    for key in ("attempts", "valid", "invalid", "correctness_failures"):
+    for key in ("attempted", "valid", "invalid", "correctness_failures"):
         if key in totals:
             _require_int(totals[key], f"totals.{key}", minimum=0)
 
@@ -1238,7 +1238,7 @@ def check_compatibility(baseline_run, candidate_run):
     elif bs != cs:
         info("environment.storage", bs, cs)
 
-    for tool in ("seven_zip", "fastgmad"):
+    for tool in ("seven_zip", "sevenzip_bridge", "sevenzip_library", "fastgmad"):
         bt = be["tools"][tool]
         ct = ce["tools"][tool]
         hard(

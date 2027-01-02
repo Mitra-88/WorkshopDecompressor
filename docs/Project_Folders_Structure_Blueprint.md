@@ -50,7 +50,6 @@ WorkshopDecompressor/
 │   └── Project_Folders_Structure_Blueprint.md
 ├── resources/
 │   └── bin/
-│       ├── Darwin/
 │       ├── Linux/
 │       └── Windows/
 ├── scripts/
@@ -100,11 +99,11 @@ WorkshopDecompressor/
 | `workshop_decompressor/` | Python application package | 7 modules plus package entry files | Relative imports inside the package; `cli.py` is the entry point |
 | `tests/` | Correctness and benchmark tests | 13 test modules, 1 helper, 9 fixtures | `test_*.py` modules; fixtures live in `tests/fixtures/` |
 | `benchmarks/` | Benchmark harness | 4 benchmark modules | Runs with or without `-m benchmarks.bench_concurrency`; imports from the package and works against a chosen core directory |
-| `resources/bin/` | Bundled native tools | `Darwin`, `Linux`, `Windows` directories | Each OS directory contains `7zz`, `fastgmad`, and licenses |
+| `resources/bin/` | Bundled native tools | `Linux`, `Windows` directories | Each OS directory contains `7zz`, `7zbridge`, `7z.dll`/`7z.so`, `fastgmad`, and licenses |
 | `assets/` | Documentation assets | Icon files, README images, screenshot | Binary image files; referenced by README and build commands |
 | `docs/` | Project documentation | `BUILD.md`, `BENCHMARKING.md`, this blueprint | Long-form guides live here; root README and AGENTS link here |
 | `scripts/` | Repository helper scripts | `run_fast_tests.py`, `freeze_tool_versions.py` | Standard-library Python scripts run from the repository root |
-| `.github/` | GitHub automation | `workflows/build.yml`, issue template | Per-OS build jobs; checkout includes submodules recursively |
+| `.github/` | GitHub automation | `workflows/build.yml`, issue template | Windows and Linux build jobs; checkout includes submodules recursively |
 | `third_party/` | Native submodules | `7zip`, `fastgmad`, `gmad` | Each directory is a separate repository with its own `AGENTS.md` and commit history |
 
 Application module roles:
@@ -136,7 +135,7 @@ Application module roles:
 - Python package names use lowercase snake_case: `workshop_decompressor`.
 - Python modules and package files use lowercase snake_case; entry files are `__init__.py` and `__main__.py`.
 - Tests use `test_*.py`; benchmark harness modules use `bench_*.py`; benchmark support in tests uses `bench_test_support.py`.
-- OS directories under `resources/bin/` use Python `platform.system()` names: `Windows`, `Linux`, `Darwin`.
+- OS directories under `resources/bin/` use Python `platform.system()` names: `Windows`, `Linux`.
 - Resource, documentation, script, benchmark, test, and asset directories use lowercase plural names except `tests/` and `benchmarks/`.
 - Submodule directories use lowercase project names: `third_party/7zip`, `third_party/fastgmad`, `third_party/gmad`.
 - Root metadata files use standard names: `README.md`, `LICENSE`, `pyproject.toml`, `uv.lock`, `version.txt`, `Cargo.toml`, `Cargo.lock`, `AGENTS.md`, and `main.py`.
@@ -160,7 +159,7 @@ Application module roles:
 - `build_commit.txt`, `build_tools.txt`, and `build_date.txt` are generated at the repository root during builds and ignored by Git; `build_date.txt` supplies the UTC timestamp shown in Build Info.
 - CI writes built executables to `dist/`; local PyInstaller state goes in `build/` and `dist/`.
 - Rust builds from the root go to `target/`; standalone fastgmad builds go to `third_party/fastgmad/target/`.
-- Bundled release outputs are copied into `resources/bin/<OS>` as a pair with licenses and embedded at `resources/bin/<OS>` in the one-file executable.
+- Bundled release outputs are copied into `resources/bin/<OS>` as a complete bundle with licenses and embedded at `resources/bin/<OS>` in the one-file executable.
 - Root and fastgmad Cargo workspaces share profile intentions; their separate `Cargo.lock` files must stay synchronized when dependencies change.
 
 ## 8. Technology-Specific Organization
@@ -182,7 +181,7 @@ Application module roles:
 
 ### Other subprojects
 
-- `third_party/7zip` contains the 7-Zip fork used to produce `7zz`.
+- `third_party/7zip` contains the 7-Zip fork used to produce `7zz` and `7zbridge` plus `7z.dll`/`7z.so`.
 - `third_party/gmad` is the original C++ reference implementation and is not built or shipped by the parent project.
 
 ## 9. Extension and Evolution

@@ -1,11 +1,16 @@
 import os
 import platform
-import unicodedata
 import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
 
 _SUPPORTED_SEVENZIP_KINDS = frozenset({"file", "dir", "symlink"})
+
+
+def _check_cancelled():
+    from .utils import _check_cancelled as check_cancelled
+
+    check_cancelled()
 
 
 @dataclass(frozen=True)
@@ -37,25 +42,26 @@ def crc32_file(path):
     digest = 0
     with open(path, "rb") as handle:
         while chunk := handle.read(1024 * 1024):
+            _check_cancelled()
             digest = zlib.crc32(chunk, digest)
     return digest & 0xFFFFFFFF
 
 
 def _relative_key(relative):
-    key = os.path.normcase(relative)
-    if platform.system() == "Darwin":
-        key = unicodedata.normalize("NFD", key).casefold()
-    return key
+    return os.path.normcase(relative)
 
 
 def _validate_relative_path(value):
     if not isinstance(value, str) or not value:
         return None
-    if "\x00" in value or "\\" in value:
+    if "\x00" in value:
         return None
+    if platform.system() == "Windows":
+        if "\\" in value:
+            return None
+        if len(value) >= 2 and value[1] == ":" and value[0].isalpha():
+            return None
     if value.startswith("/"):
-        return None
-    if len(value) >= 2 and value[1] == ":" and value[0].isalpha():
         return None
     parts = value.split("/")
     if any(part in ("", ".", "..") for part in parts):
@@ -77,9 +83,11 @@ def _walk_actual(root):
     actual = {}
     pending = [(root, "")]
     while pending:
+        _check_cancelled()
         directory, prefix = pending.pop()
         entries = sorted(os.scandir(directory), key=lambda entry: entry.name)
         for entry in entries:
+            _check_cancelled()
             relative = f"{prefix}/{entry.name}" if prefix else entry.name
             path = Path(entry.path)
             if _is_link_entry(entry):
@@ -103,15 +111,16 @@ def _walk_actual(root):
 def _symlink_is_safe(output_root, parent, target):
     if not target or "\x00" in target:
         return False
-    if target.startswith(("/", "\\")):
+    windows = platform.system() == "Windows"
+    if target.startswith("/") or (windows and target.startswith("\\")):
         return False
     target_path = Path(target)
-    if target_path.is_absolute() or target_path.drive:
+    if target_path.is_absolute() or (windows and target_path.drive):
         return False
     try:
         resolved = (parent / target_path).resolve(strict=False)
         return resolved.is_relative_to(output_root.resolve(strict=False))
-    except OSError:
+    except OSError, ValueError:
         return False
 
 
@@ -223,6 +232,7 @@ def _audit_tree(
 
     expected_by_key = {}
     for item in expected:
+        _check_cancelled()
         relative = _validate_relative_path(item.output)
         if relative is None:
             result.failures.append(
@@ -251,6 +261,7 @@ def _audit_tree(
         _add_parent_dirs(relative, allowed, expected_by_key, result)
 
     for generated_path in generated:
+        _check_cancelled()
         relative = _validate_relative_path(generated_path)
         if relative is None:
             result.failures.append(
@@ -283,6 +294,7 @@ def _audit_tree(
         return
 
     for key, (relative, kind, _path) in actual.items():
+        _check_cancelled()
         if key not in allowed:
             result.failures.append(
                 Problem(
@@ -304,6 +316,7 @@ def _audit_tree(
             )
 
     for key, (relative, item) in expected_by_key.items():
+        _check_cancelled()
         found = actual.get(key)
         if found is None:
             result.failures.append(
@@ -514,9 +527,7 @@ def audit_gma_output(report, manifest, output_dir):
     return result
 
 
-def audit_archive_output(
-    report, output_dir, *, allow_data_after_end=False, generated=()
-):
+def audit_archive_output(report, output_dir, *, generated=()):
     result = VerificationResult()
     open_result = report.open
     if open_result.result != "ok":
@@ -574,15 +585,14 @@ def audit_archive_output(
                 )
             )
         if entry.op_result == "data_after_end":
-            problem = Problem(
-                "data_after_end",
-                entry.index,
-                entry.reason or f"{entry.path} has data after the end of the payload",
+            result.failures.append(
+                Problem(
+                    "data_after_end",
+                    entry.index,
+                    entry.reason
+                    or f"{entry.path} has data after the end of the payload",
+                )
             )
-            if allow_data_after_end:
-                result.warnings.append(problem)
-            else:
-                result.failures.append(problem)
         elif entry.op_result == "unexpected_end":
             result.warnings.append(
                 Problem(

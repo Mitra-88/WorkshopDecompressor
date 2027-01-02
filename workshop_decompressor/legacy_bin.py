@@ -2,6 +2,8 @@ import lzma
 from dataclasses import dataclass
 from pathlib import Path
 
+from .utils import _check_cancelled
+
 _UNKNOWN_SIZE = 0xFFFFFFFFFFFFFFFF
 _HEADER_SIZE = 13
 _CHUNK_SIZE = 1024 * 1024
@@ -34,6 +36,7 @@ def extract_legacy_bin(source, destination):
         pending = header
         try:
             while True:
+                _check_cancelled()
                 if pending:
                     data = pending
                     pending = b""

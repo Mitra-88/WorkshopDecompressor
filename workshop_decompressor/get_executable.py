@@ -7,7 +7,6 @@ import platform
 import shutil
 import stat
 import sys
-import tarfile
 import tempfile
 import time
 import urllib.error
@@ -29,7 +28,6 @@ TOOL_RELEASE_REPOS = {
 _OS_KEYWORDS = {
     "Windows": ("windows",),
     "Linux": ("linux",),
-    "Darwin": ("macos", "darwin"),
 }
 
 _API_TIMEOUT = 20
@@ -310,22 +308,6 @@ def _extract_tool(archive_path, member_name, dest_path):
 
                 with bundle.open(match) as src, open(temp_path, "wb") as out:
                     shutil.copyfileobj(src, out)
-        elif tarfile.is_tarfile(archive_path):
-            with tarfile.open(archive_path) as bundle:
-                match = next(
-                    (
-                        member
-                        for member in bundle.getmembers()
-                        if member.isfile() and Path(member.name).name == member_name
-                    ),
-                    None,
-                )
-
-                if match is None:
-                    return False
-
-                with bundle.extractfile(match) as src, open(temp_path, "wb") as out:
-                    shutil.copyfileobj(src, out)
         else:
             return None
 
@@ -478,6 +460,15 @@ def _is_transient_startup_failure(reason):
     return reason == "it did not finish starting up"
 
 
+def _install_staged_bundle(staging_dir, bin_dir, members):
+    for filename in members:
+        try:
+            os.replace(staging_dir / filename, bin_dir / filename)
+        except OSError as exc:
+            return str(exc)
+    return None
+
+
 def _recover_missing_tools(missing, bin_dir, progress_factory=None):
     system = platform.system()
     system_keyword = _OS_KEYWORDS.get(system)
@@ -515,7 +506,7 @@ def _recover_missing_tools(missing, bin_dir, progress_factory=None):
             continue
         temp_archive = Path(temp_name)
         members = _tool_bundle_members(name, system)
-        extracted_paths = []
+        staging_dir = None
 
         try:
             logger.info("Downloading %s...", Path(url).name)
@@ -531,9 +522,12 @@ def _recover_missing_tools(missing, bin_dir, progress_factory=None):
                 continue
 
             logger.info("Checksum verified, extracting the tool...")
+            staging_dir = Path(
+                tempfile.mkdtemp(prefix=f".{name}-extract-", dir=bin_dir)
+            )
             extract_failed = False
             for filename in members:
-                destination = bin_dir / filename
+                destination = staging_dir / filename
                 extracted = _extract_tool(temp_archive, filename, destination)
                 if extracted is False:
                     logger.warning(
@@ -549,43 +543,41 @@ def _recover_missing_tools(missing, bin_dir, progress_factory=None):
                     )
                     extract_failed = True
                     break
-                extracted_paths.append(destination)
             if extract_failed:
-                for path in extracted_paths:
-                    _unlink_quiet(path)
                 continue
-        finally:
-            _unlink_quiet(temp_archive)
 
-        tool_path = bin_dir / members[0]
-        filename = members[0]
+            filename = members[0]
+            staged_tool = staging_dir / filename
+            try:
+                os.chmod(staged_tool, staged_tool.stat().st_mode | stat.S_IEXEC)
+            except OSError:
+                pass
 
-        try:
-            os.chmod(tool_path, tool_path.stat().st_mode | stat.S_IEXEC)
-        except OSError:
-            pass
+            logger.info("Checking that %s runs on this CPU...", filename)
+            failure = _startup_failure(staged_tool, name)
 
-        logger.info("Checking that %s runs on this CPU...", filename)
-        failure = _startup_failure(tool_path, name)
-
-        if failure:
-            if _is_transient_startup_failure(failure):
-                logger.warning(
-                    "%s was downloaded but the startup check did not complete (%s). "
-                    "The file was kept for the next run.",
-                    filename,
-                    failure,
-                )
-                continue
-            removal_error = None
-            for path in extracted_paths:
-                try:
-                    path.unlink(missing_ok=True)
-                except OSError as exc:
-                    if removal_error is None:
-                        removal_error = exc
-            if _is_cpu_failure_reason(failure):
-                if removal_error is None:
+            if failure:
+                if _is_transient_startup_failure(failure):
+                    install_error = _install_staged_bundle(
+                        staging_dir, bin_dir, members
+                    )
+                    if install_error is None:
+                        logger.warning(
+                            "%s was downloaded but the startup check did not complete (%s). "
+                            "The file was kept for the next run.",
+                            filename,
+                            failure,
+                        )
+                    else:
+                        logger.warning(
+                            "%s was downloaded but the startup check did not complete (%s) "
+                            "and the file could not be kept (%s).",
+                            filename,
+                            failure,
+                            install_error,
+                        )
+                    continue
+                if _is_cpu_failure_reason(failure):
                     logger.warning(
                         "%s was downloaded but would not run on this CPU and was removed. "
                         "It may need a newer processor (AVX2). Use the manual path option instead.",
@@ -593,37 +585,35 @@ def _recover_missing_tools(missing, bin_dir, progress_factory=None):
                     )
                 else:
                     logger.warning(
-                        "%s was downloaded but would not run on this CPU and could not be removed (%s). "
-                        "It may need a newer processor (AVX2). Use the manual path option instead.",
+                        "%s was downloaded but failed its startup check (%s) and was removed. "
+                        "Use the manual path option instead.",
                         filename,
-                        removal_error,
+                        failure,
                     )
-            elif removal_error is None:
-                logger.warning(
-                    "%s was downloaded but failed its startup check (%s) and was removed. "
-                    "Use the manual path option instead.",
-                    filename,
-                    failure,
-                )
-            else:
-                logger.warning(
-                    "%s was downloaded but failed its startup check (%s) and could not be removed (%s). "
-                    "Use the manual path option instead.",
-                    filename,
-                    failure,
-                    removal_error,
-                )
-            continue
+                continue
 
-        recovered[name] = str(tool_path)
-        logger.info("Installed %s successfully.", filename)
+            install_error = _install_staged_bundle(staging_dir, bin_dir, members)
+            if install_error is not None:
+                logger.warning(
+                    "%s passed its startup check but could not be installed (%s).",
+                    filename,
+                    install_error,
+                )
+                continue
+
+            recovered[name] = str(bin_dir / filename)
+            logger.info("Installed %s successfully.", filename)
+        finally:
+            if staging_dir is not None:
+                shutil.rmtree(staging_dir, ignore_errors=True)
+            _unlink_quiet(temp_archive)
 
     return recovered
 
 
 def prepare_executables(exec_paths):
     system = platform.system()
-    if system not in ("Linux", "Darwin"):
+    if system != "Linux":
         return
 
     for name, executable_path in exec_paths.items():
@@ -636,21 +626,6 @@ def prepare_executables(exec_paths):
                 name,
                 exc,
             )
-
-        if system == "Darwin":
-            try:
-                run(
-                    ["xattr", "-d", "com.apple.quarantine", str(path)],
-                    stdout=DEVNULL,
-                    stderr=DEVNULL,
-                    check=False,
-                )
-            except OSError as exc:
-                logger.warning(
-                    "Could not clear the macOS quarantine flag on %s. If macOS refuses to open it, right-click it and choose Open. Reason: %s",
-                    name,
-                    exc,
-                )
 
 
 def _display_path(path):

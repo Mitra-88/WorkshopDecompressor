@@ -1,5 +1,3 @@
-import bz2
-import gzip
 import io
 import json
 import lzma
@@ -10,7 +8,6 @@ import shutil
 import struct
 import subprocess
 import sys
-import tarfile
 import tempfile
 import threading
 import tomllib
@@ -208,29 +205,6 @@ class SevenZipDetectionTests(unittest.TestCase):
         self.assertTrue(extracted)
         self.assertTrue((leftover / "Sample.rar").exists())
 
-    def test_standalone_xz_and_bz2_are_extracted(self):
-        payload = b"standalone archive payload\n" * 200
-        xz = self.tmp / "note.xz"
-        bz2_file = self.tmp / "other.bz2"
-        xz.write_bytes(lzma.compress(payload))
-        bz2_file.write_bytes(bz2.compress(payload))
-
-        found = {path.name for path in extract_archives.find_archives()}
-        self.assertIn("note.xz", found)
-        self.assertIn("other.bz2", found)
-
-        leftover = self.tmp / "Leftover"
-        leftover.mkdir()
-        for archive, output_name in ((xz, "note"), (bz2_file, "other")):
-            outcome = extract_archives.extract_archive(
-                archive, leftover, str(SEVEN_ZIP)
-            )
-            self.assertTrue(outcome["success"], outcome["error"])
-            self.assertEqual(
-                (self.tmp / output_name / output_name).read_bytes(), payload
-            )
-            self.assertTrue((leftover / archive.name).exists())
-
     def test_dotted_archive_name_gets_output_dir(self):
         archive_copy = self.tmp / "My.Addon.zip"
         archive_copy.write_bytes((FIXTURE_DIR / "Sample.zip").read_bytes())
@@ -258,40 +232,21 @@ class SevenZipDetectionTests(unittest.TestCase):
         self.assertTrue(outcome["error"])
         self.assertFalse((leftover / "Broken.7z").exists())
 
-    def test_zip_and_tar_route_through_sevenzip(self):
-        for name in ("Sample.zip", "Sample.tar"):
-            archive_copy = self.tmp / name
-            archive_copy.write_bytes((FIXTURE_DIR / name).read_bytes())
-            leftover = self.tmp / "Leftover"
-            leftover.mkdir(exist_ok=True)
+    def test_zip_routes_through_sevenzip(self):
+        name = "Sample.zip"
+        archive_copy = self.tmp / name
+        archive_copy.write_bytes((FIXTURE_DIR / name).read_bytes())
+        leftover = self.tmp / "Leftover"
+        leftover.mkdir(exist_ok=True)
 
-            outcome = extract_archives.extract_archive(
-                archive_copy, leftover, str(SEVEN_ZIP)
-            )
+        outcome = extract_archives.extract_archive(
+            archive_copy, leftover, str(SEVEN_ZIP)
+        )
 
-            self.assertTrue(outcome["success"], outcome["error"])
-            self.assertTrue((leftover / name).exists())
-            extracted = list(self.tmp.glob(f"{Path(name).stem}*/**/Sample.txt"))
-            self.assertTrue(extracted, f"Sample.txt not extracted from {name}")
-
-    def test_compound_tar_extracts_final_contents(self):
-        for name in ("Sample.tar.gz", "Sample.tar.xz", "Sample.tar.bz2"):
-            archive_copy = self.tmp / name
-            archive_copy.write_bytes((FIXTURE_DIR / name).read_bytes())
-            leftover = self.tmp / "Leftover"
-            leftover.mkdir(exist_ok=True)
-
-            outcome = extract_archives.extract_archive(
-                archive_copy, leftover, str(SEVEN_ZIP)
-            )
-
-            self.assertTrue(outcome["success"], outcome["error"])
-            extracted = list(
-                self.tmp.glob(f"{Path(name).stem.removesuffix('.tar')}*/**/Sample.txt")
-            )
-            self.assertTrue(extracted, f"Sample.txt not extracted from {name}")
-            leftovers = list(leftover.glob("*.tar"))
-            self.assertFalse(leftovers, f"intermediate tar left behind for {name}")
+        self.assertTrue(outcome["success"], outcome["error"])
+        self.assertTrue((leftover / name).exists())
+        extracted = list(self.tmp.glob(f"{Path(name).stem}*/**/Sample.txt"))
+        self.assertTrue(extracted, f"Sample.txt not extracted from {name}")
 
     def test_unwritable_output_folder_fails_fast(self):
         blocker = self.tmp / "Extracted-Addons"
@@ -328,18 +283,20 @@ class SafeExtractionTests(unittest.TestCase):
         os.chdir(self._old_cwd)
         shutil.rmtree(self.tmp, ignore_errors=True)
 
-    def _cut_tar_gz(self, percent):
-        data = (FIXTURE_DIR / "Sample.tar.gz").read_bytes()
-        archive = self.tmp / f"Sample-{percent}.tar.gz"
-        archive.write_bytes(data[: int(len(data) * percent / 100)])
-        return archive
-
     def _make_zip(self, name, payloads, method=zipfile.ZIP_STORED):
         path = self.tmp / name
         with zipfile.ZipFile(path, "w", method) as bundle:
             for index, payload in enumerate(payloads):
                 bundle.writestr(f"f{index}.bin", payload)
         return path
+
+    def _cut_zip_central(self, name):
+        archive = self._make_zip(
+            name, [b"x" * 100_000, b"y" * 100_000], method=zipfile.ZIP_DEFLATED
+        )
+        raw = archive.read_bytes()
+        archive.write_bytes(raw[: raw.index(b"PK\x01\x02")])
+        return archive
 
     def test_zip_central_directory_cut_is_a_warning(self):
         payloads = [b"x" * 100_000, b"y" * 100_000, b"z" * 100_000]
@@ -395,33 +352,8 @@ class SafeExtractionTests(unittest.TestCase):
         self.assertEqual((out / "f1.bin").read_bytes(), payloads[1])
         self.assertEqual((out / "f2.bin").read_bytes(), payloads[2])
 
-    def test_tar_gz_cut_at_the_end_warns_and_cut_inside_data_fails(self):
-        archive = self._cut_tar_gz(97)
-        out = self.tmp / "out-97"
-        out.mkdir()
-        ok, kind, _, _ = run_sevenzip_extraction(str(SEVEN_ZIP), archive, out)
-        self.assertTrue(ok)
-        self.assertEqual(kind, "truncated")
-        self.assertEqual((out / "Sample.txt").read_bytes(), b"Text")
-
-        for percent in (55, 70, 85):
-            with self.subTest(percent=percent):
-                archive = self._cut_tar_gz(percent)
-                out = self.tmp / f"out-{percent}"
-                out.mkdir()
-
-                ok, kind, _, message = run_sevenzip_extraction(
-                    str(SEVEN_ZIP), archive, out
-                )
-
-                self.assertFalse(ok)
-                self.assertIsNone(kind)
-                self.assertIn("damaged or incomplete", message)
-                if percent != 85:
-                    self.assertFalse((out / "Sample.txt").exists())
-
     def test_archive_warning_is_plain_words(self):
-        archive = self._cut_tar_gz(97)
+        archive = self._cut_zip_central("cut-warning.zip")
         leftover = self.tmp / "Leftover"
         leftover.mkdir()
 
@@ -431,7 +363,7 @@ class SafeExtractionTests(unittest.TestCase):
         self.assertIn("cut off at the end", outcome["warning"])
 
     def test_strict_mode_turns_a_warning_into_a_failure(self):
-        archive = self._cut_tar_gz(97)
+        archive = self._cut_zip_central("cut-strict.zip")
         leftover = self.tmp / "Leftover"
         leftover.mkdir()
         utils.strict_mode = True
@@ -542,6 +474,63 @@ class SafeExtractionTests(unittest.TestCase):
 
         self.assertTrue((bin_dir / "Failed-Extracts" / "bad.gma").exists())
         self.assertEqual(second["gma_found"], 0)
+
+    def test_failed_inner_gma_is_attributed_to_source_bin(self):
+        source = self.tmp / "BadLegacy.bin"
+        source.write_bytes(lzma.compress(b"GMAD" + b"broken", format=lzma.FORMAT_ALONE))
+
+        def fake_extract(gma_file, tool_path):
+            return {
+                "file": Path(gma_file),
+                "success": False,
+                "returncode": 1,
+                "error": "broken derived addon",
+                "warning": None,
+                "partial": None,
+            }
+
+        with mock.patch.object(
+            extract_addons, "extract_gma_file", side_effect=fake_extract
+        ):
+            summary = extract_addons.run_addon_extraction({"fastgmad": "unused"})
+
+        failed = self.tmp / "Failed-Extracts"
+        self.assertTrue((failed / "BadLegacy.bin").is_file())
+        self.assertTrue((failed / "BadLegacy.gma").is_file())
+        self.assertIn(
+            "BadLegacy.bin",
+            (failed / "extraction-errors.log").read_text(encoding="utf-8"),
+        )
+        self.assertFalse((self.tmp / "Leftover" / "BadLegacy.bin").exists())
+        self.assertEqual(summary["failed"], 1)
+        self.assertEqual(summary["succeeded"], 0)
+        self.assertEqual(Path(summary["failures"][0]["file"]).resolve(), source)
+
+    def test_bin_with_bin_suffix_in_stem_is_extracted(self):
+        source = self.tmp / "Double.bin.bin"
+        source.write_bytes(lzma.compress(b"GMAD" + b"broken", format=lzma.FORMAT_ALONE))
+        seen = []
+
+        def fake_extract(gma_file, tool_path):
+            seen.append(Path(gma_file))
+            return {
+                "file": Path(gma_file),
+                "success": True,
+                "returncode": 0,
+                "error": None,
+                "warning": None,
+                "partial": None,
+            }
+
+        with mock.patch.object(
+            extract_addons, "extract_gma_file", side_effect=fake_extract
+        ):
+            summary = extract_addons.run_addon_extraction({"fastgmad": "unused"})
+
+        self.assertEqual([path.name for path in seen], ["Double.bin.gma"])
+        self.assertEqual(summary["gma_found"], 1)
+        self.assertEqual(summary["failed"], 0)
+        self.assertTrue((self.tmp / "Leftover" / "Double.bin.bin").exists())
 
     def test_failed_archive_moves_with_its_log_and_is_not_rescanned(self):
         (self.tmp / "Broken.zip").write_bytes(b"not an archive")
@@ -753,149 +742,11 @@ class RegressionFixTests(unittest.TestCase):
         os.chdir(self._old_cwd)
         shutil.rmtree(self.tmp, ignore_errors=True)
 
-    def _make_tar(self, name, members, format=tarfile.USTAR_FORMAT):
-        path = self.tmp / name
-        with tarfile.open(path, "w", format=format) as archive:
-            for member in members:
-                if isinstance(member, tuple):
-                    arcname, data = member
-                    info = tarfile.TarInfo(arcname)
-                    info.size = len(data)
-                    archive.addfile(info, io.BytesIO(data))
-                else:
-                    archive.addfile(member)
-        return path
-
-    def test_truncated_tar_without_end_marker_fails(self):
-        archive = self._make_tar(
-            "two.tar", [("first.txt", b"A" * 100), ("second.txt", b"B" * 100)]
-        )
-        archive.write_bytes(archive.read_bytes()[:1024])
-        out = self.tmp / "out"
-        out.mkdir()
-
-        ok, kind, _, message = run_sevenzip_extraction(str(SEVEN_ZIP), archive, out)
-
-        self.assertFalse(ok)
-        self.assertIsNone(kind)
-        self.assertIn("damaged or incomplete", message)
-        self.assertFalse(utils._tar_is_complete(archive, out))
-        self.assertFalse((out / "second.txt").exists())
-
-    def test_inner_tar_in_plain_tar_stays_a_member(self):
-        inner = self._make_tar("inner.tar", [("inside.txt", b"inside")])
-        outer = self.tmp / "outer.tar"
-        with tarfile.open(outer, "w", format=tarfile.USTAR_FORMAT) as archive:
-            archive.add(inner, arcname="payload.tar")
-        out = self.tmp / "out"
-        out.mkdir()
-
-        ok, _, _, _ = run_sevenzip_extraction(str(SEVEN_ZIP), outer, out)
-
-        self.assertTrue(ok)
-        self.assertTrue((out / "payload.tar").is_file())
-        self.assertFalse((out / "inside.txt").exists())
-
-    def test_truncated_outer_tar_with_inner_tar_fails(self):
-        inner = self._make_tar("inner.tar", [("inside.txt", b"inside")])
-        outer = self.tmp / "outer.tar"
-        with tarfile.open(outer, "w", format=tarfile.USTAR_FORMAT) as archive:
-            archive.add(inner, arcname="payload.tar")
-            info = tarfile.TarInfo("tail.txt")
-            info.size = 5
-            archive.addfile(info, io.BytesIO(b"tail!"))
-        inner_padded = ((inner.stat().st_size + 511) // 512) * 512
-        outer.write_bytes(outer.read_bytes()[: 512 + inner_padded])
-        out = self.tmp / "out"
-        out.mkdir()
-
-        ok, kind, _, _ = run_sevenzip_extraction(str(SEVEN_ZIP), outer, out)
-
-        self.assertFalse(ok)
-        self.assertIsNone(kind)
-
-    def test_gnu_longname_tar_is_accepted(self):
-        long_name = "d" * 90 + "/" + "f" * 40 + ".txt"
-        archive = self._make_tar(
-            "long.tar", [(long_name, b"hello")], format=tarfile.GNU_FORMAT
-        )
-        out = self.tmp / "out"
-        out.mkdir()
-
-        ok, _, _, message = run_sevenzip_extraction(str(SEVEN_ZIP), archive, out)
-
-        self.assertTrue(ok, message)
-        self.assertEqual((out / long_name).read_bytes(), b"hello")
-
-    def test_tar_dangerous_symlink_is_rejected(self):
-        link = tarfile.TarInfo("evil_link")
-        link.type = tarfile.SYMTYPE
-        link.linkname = "../outside_target"
-        archive = self._make_tar("link.tar", [("file.txt", b"ok"), link])
-        out = self.tmp / "out"
-        out.mkdir()
-
-        ok, kind, _, _ = run_sevenzip_extraction(str(SEVEN_ZIP), archive, out)
-
-        self.assertFalse(ok)
-        self.assertIsNone(kind)
-
-    def test_tar_symlink_entry_must_be_created_as_symlink(self):
-        link = tarfile.TarInfo("link")
-        link.type = tarfile.SYMTYPE
-        link.linkname = "target.txt"
-        archive = self._make_tar("safe-link.tar", [("target.txt", b"hello"), link])
-        out = self.tmp / "out-safe-link"
-        out.mkdir()
-
-        ok, _kind, code, message = run_sevenzip_extraction(str(SEVEN_ZIP), archive, out)
-
-        extracted = out / "link"
-        if extracted.is_symlink():
-            self.assertTrue(ok, (code, message))
-        else:
-            self.assertFalse(ok, (code, message, extracted.exists()))
-
-    def test_tar_symlink_uses_link_directory_and_does_not_alias_target(self):
-        link = tarfile.TarInfo("sub/link")
-        link.type = tarfile.SYMTYPE
-        link.linkname = "../top.txt"
-        archive = self._make_tar(
-            "safe-relative-link.tar", [("top.txt", b"hello"), link]
-        )
-        out = self.tmp / "out-safe-relative-link"
-        (out / "sub").mkdir(parents=True)
-        (out / "top.txt").write_bytes(b"hello")
-        link_path = out / "sub" / "link"
-        original_resolve = Path.resolve
-        original_is_symlink = Path.is_symlink
-        original_readlink = os.readlink
-
-        def fake_resolve(path, *args, **kwargs):
-            if path == link_path:
-                return (out / "top.txt").resolve()
-            return original_resolve(path, *args, **kwargs)
-
-        def fake_is_symlink(path):
-            if path == link_path:
-                return True
-            return original_is_symlink(path)
-
-        def fake_readlink(path):
-            if Path(path) == link_path:
-                return "../top.txt"
-            return original_readlink(path)
-
-        with (
-            mock.patch.object(Path, "resolve", fake_resolve),
-            mock.patch.object(Path, "is_symlink", fake_is_symlink),
-            mock.patch.object(utils.os, "readlink", fake_readlink),
-        ):
-            self.assertTrue(utils._tar_is_complete(archive, out))
-
     def test_bridge_process_failure_fails(self):
-        archive = self._make_tar("fatal.tar", [("f.txt", b"hello")])
-        out = self.tmp / "out-fatal-tar"
+        archive = self.tmp / "fatal.zip"
+        with zipfile.ZipFile(archive, "w", zipfile.ZIP_STORED) as bundle:
+            bundle.writestr("f.txt", b"hello")
+        out = self.tmp / "out-fatal-zip"
         out.mkdir()
         with mock.patch.object(
             utils,
@@ -1141,23 +992,21 @@ class RegressionFixTests(unittest.TestCase):
         self.assertFalse(empty.exists())
         self.assertTrue((self.tmp / "Failed-Extracts" / "bad.gma").is_file())
 
-    def test_strict_probe_is_bounded_and_does_not_cache_timeout(self):
+    def test_strict_probe_is_bounded_and_caches_timeout(self):
         path = "probe-fastgmad-timeout-case"
         extract_addons._strict_probe_cache.pop(path, None)
         calls = []
 
         def fake_run(command, **kwargs):
             calls.append(kwargs)
-            if len(calls) == 1:
-                raise subprocess.TimeoutExpired(command, kwargs["timeout"])
-            return subprocess.CompletedProcess(command, 2, "", "usage --strict")
+            raise subprocess.TimeoutExpired(command, kwargs["timeout"])
 
         with mock.patch.object(extract_addons, "run", side_effect=fake_run):
             self.assertFalse(extract_addons._strict_supported(path))
-            self.assertTrue(extract_addons._strict_supported(path))
-            self.assertTrue(extract_addons._strict_supported(path))
+            self.assertFalse(extract_addons._strict_supported(path))
+            self.assertFalse(extract_addons._strict_supported(path))
 
-        self.assertEqual(len(calls), 2)
+        self.assertEqual(len(calls), 1)
         self.assertEqual(calls[0]["stdin"], subprocess.DEVNULL)
         self.assertEqual(calls[0]["timeout"], 20)
 
@@ -1504,43 +1353,6 @@ class RegressionFixTests(unittest.TestCase):
         ok, kind, code, message = run_sevenzip_extraction(str(SEVEN_ZIP), archive, out)
         self.assertTrue(ok, (kind, code, message))
 
-    def test_tar_with_only_dot_directory_is_valid(self):
-        archive = self.tmp / "dot-dir.tar"
-        with tarfile.open(archive, "w") as bundle:
-            info = tarfile.TarInfo("./")
-            info.type = tarfile.DIRTYPE
-            bundle.addfile(info)
-        out = self.tmp / "out-dot-dir"
-        out.mkdir()
-
-        ok, kind, code, message = run_sevenzip_extraction(str(SEVEN_ZIP), archive, out)
-        self.assertTrue(ok, (kind, code, message))
-
-    def test_truncated_gnu_sparse_header_fails_cleanly(self):
-        header = bytearray(512)
-        header[:1] = b"x"
-        header[100:108] = b"0000644\0"
-        header[108:116] = b"0000000\0"
-        header[116:124] = b"0000000\0"
-        header[124:136] = b"00000000000\0"
-        header[136:148] = b"00000000000\0"
-        header[148:156] = b"        "
-        header[156:157] = b"S"
-        header[257:263] = b"ustar\0"
-        header[263:265] = b"00"
-        header[482] = 1
-        header[148:156] = f"{sum(header):06o}\0 ".encode()
-        archive = self.tmp / "sparse.tar"
-        archive.write_bytes(bytes(header))
-        out = self.tmp / "out-sparse"
-        out.mkdir()
-
-        self.assertFalse(utils._tar_is_complete(archive, out))
-        ok, kind, _code, _message = run_sevenzip_extraction(
-            str(SEVEN_ZIP), archive, out
-        )
-        self.assertFalse(ok, kind)
-
     def test_stored_zip_with_data_descriptor_is_validated_locally(self):
         class Unseekable(io.RawIOBase):
             def __init__(self):
@@ -1607,13 +1419,6 @@ class RegressionFixTests(unittest.TestCase):
         self.assertTrue(ok, (kind, code, message))
         self.assertEqual((out / "\u00e9.txt").read_text(), "hello")
 
-    def test_path_key_normalizes_macos_case_and_unicode(self):
-        with mock.patch.object(utils.platform, "system", return_value="Darwin"):
-            self.assertEqual(
-                utils._path_key("caf\u00e9.txt"),
-                utils._path_key("CAFE\u0301.TXT"),
-            )
-
     def test_zip_zero_length_entry_is_checked_after_extraction(self):
         archive = self.tmp / "empty-entry.zip"
         with zipfile.ZipFile(archive, "w", zipfile.ZIP_STORED) as bundle:
@@ -1629,20 +1434,6 @@ class RegressionFixTests(unittest.TestCase):
 
         state, _reason = utils._zip_verdict(archive, out)
         self.assertEqual(state, "damaged")
-
-    def test_duplicate_tar_members_use_last_occurrence(self):
-        archive = self._make_tar(
-            "duplicate.tar", [("f.txt", b"abc"), ("f.txt", b"abcdefg")]
-        )
-        out = self.tmp / "out-duplicate-tar"
-        out.mkdir()
-
-        ok, _kind, _code, message = run_sevenzip_extraction(
-            str(SEVEN_ZIP), archive, out
-        )
-
-        self.assertTrue(ok, message)
-        self.assertEqual((out / "f.txt").read_bytes(), b"abcdefg")
 
     def test_duplicate_zip_members_use_last_occurrence(self):
         archive = self.tmp / "duplicate.zip"
@@ -1661,45 +1452,15 @@ class RegressionFixTests(unittest.TestCase):
         self.assertTrue(ok, message)
         self.assertEqual((out / "f.txt").read_bytes(), b"abcdefg")
 
-    def test_tar_hard_link_to_missing_target_fails(self):
-        link = tarfile.TarInfo("b.txt")
-        link.type = tarfile.LNKTYPE
-        link.linkname = "missing.txt"
-        archive = self._make_tar("missing-link.tar", [("a.txt", b"ok"), link])
-        out = self.tmp / "out-missing-link"
-        out.mkdir()
-
-        ok, _kind, _code, _message = run_sevenzip_extraction(
-            str(SEVEN_ZIP), archive, out
-        )
-
-        self.assertFalse(ok)
-
-    def test_empty_tar_and_tar_gz_are_valid(self):
-        empty_tar = self.tmp / "empty.tar"
-        with tarfile.open(empty_tar, "w"):
-            pass
-        empty_tar_gz = self.tmp / "empty.tar.gz"
-        with tarfile.open(empty_tar_gz, "w:gz"):
-            pass
-        for archive in (empty_tar, empty_tar_gz):
-            with self.subTest(archive=archive.name):
-                out = self.tmp / f"out-{archive.name}"
-                out.mkdir()
-                ok, _kind, _code, message = run_sevenzip_extraction(
-                    str(SEVEN_ZIP), archive, out
-                )
-                self.assertTrue(ok, message)
-
     def test_unique_name_preserves_known_suffixes_and_appends_for_dotted_dirs(self):
         (self.tmp / "My.Addon").mkdir()
-        (self.tmp / "foo.tar.gz").write_bytes(b"x")
+        (self.tmp / "foo.zip").write_bytes(b"x")
 
         dotted = utils.unique_name(Path("My.Addon"))
-        compound = utils.unique_name(Path("foo.tar.gz"))
+        archive = utils.unique_name(Path("foo.zip"))
 
         self.assertEqual(dotted.name, "My.Addon-1")
-        self.assertEqual(compound.name, "foo-1.tar.gz")
+        self.assertEqual(archive.name, "foo-1.zip")
 
     def test_archive_in_subdirectory_extracts_beside_source(self):
         source_dir = self.tmp / "pack"
@@ -1731,11 +1492,11 @@ class RegressionFixTests(unittest.TestCase):
         self.assertFalse((self.tmp / "Failed-Extracts").exists())
 
     def test_empty_directories_created_by_successful_archive_are_preserved(self):
-        archive = self.tmp / "empty-dirs.tar"
-        info = tarfile.TarInfo("empty")
-        info.type = tarfile.DIRTYPE
-        with tarfile.open(archive, "w") as bundle:
-            bundle.addfile(info)
+        archive = self.tmp / "empty-dirs.zip"
+        with zipfile.ZipFile(archive, "w") as bundle:
+            info = zipfile.ZipInfo("empty/")
+            info.external_attr = (0o040755 << 16) | 0x10
+            bundle.writestr(info, b"")
 
         summary = extract_archives.run_archive_extraction(seven_zip_path=str(SEVEN_ZIP))
 
@@ -1927,27 +1688,79 @@ class RegressionFixTests(unittest.TestCase):
         self.assertEqual((out / "a.txt").read_bytes(), data)
         self.assertIsNone(utils._zip_verdict(archive, out))
 
+    def test_unsigned_stored_descriptor_with_signature_in_data_is_accepted(self):
+        data = b"prefixPK\x07\x08suffix"
+        crc = zlib.crc32(data) & 0xFFFFFFFF
+        name = b"a.txt"
+        local = (
+            struct.pack(
+                "<4sHHHHHIIIHH",
+                b"PK\x03\x04",
+                20,
+                0x0008,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                len(name),
+                0,
+            )
+            + name
+        )
+        descriptor = struct.pack("<III", crc, len(data), len(data))
+        cd_offset = len(local) + len(data) + len(descriptor)
+        central = (
+            struct.pack(
+                "<4s6H3I5H2I",
+                b"PK\x01\x02",
+                20,
+                20,
+                0x0008,
+                0,
+                0,
+                0,
+                crc,
+                len(data),
+                len(data),
+                len(name),
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+            )
+            + name
+        )
+        eocd = struct.pack(
+            "<4sHHHHIIH", b"PK\x05\x06", 0, 0, 1, 1, len(central), cd_offset, 0
+        )
+        archive = self.tmp / "unsigned-signature-payload.zip"
+        archive.write_bytes(local + data + descriptor + central + eocd)
+        out = self.tmp / "out-unsigned-signature-payload"
+        out.mkdir()
+
+        ok, _kind, code, message = run_sevenzip_extraction(str(SEVEN_ZIP), archive, out)
+        self.assertTrue(ok, (code, message))
+        self.assertEqual((out / "a.txt").read_bytes(), data)
+        self.assertIsNone(utils._zip_verdict(archive, out))
+
     @unittest.skipUnless(
         platform.system() == "Windows", "7-Zip sanitization is Windows-specific"
     )
     def test_windows_sanitized_entry_names_are_accepted(self):
-        archive_zip = self.tmp / "sanitize.zip"
-        with zipfile.ZipFile(archive_zip, "w", zipfile.ZIP_STORED) as bundle:
+        archive = self.tmp / "sanitize.zip"
+        with zipfile.ZipFile(archive, "w", zipfile.ZIP_STORED) as bundle:
             bundle.writestr("a?b.txt", b"hello")
-        archive_tar = self.tmp / "sanitize.tar"
-        with tarfile.open(archive_tar, "w") as bundle:
-            info = tarfile.TarInfo("a?b.txt")
-            info.size = 5
-            bundle.addfile(info, io.BytesIO(b"hello"))
-        for archive in (archive_zip, archive_tar):
-            with self.subTest(archive=archive.name):
-                out = self.tmp / f"out-{archive.name}"
-                out.mkdir()
-                ok, _kind, _code, message = run_sevenzip_extraction(
-                    str(SEVEN_ZIP), archive, out
-                )
-                self.assertTrue(ok, message)
-                self.assertEqual((out / "a_b.txt").read_bytes(), b"hello")
+        out = self.tmp / "out-sanitize"
+        out.mkdir()
+        ok, _kind, _code, message = run_sevenzip_extraction(
+            str(SEVEN_ZIP), archive, out
+        )
+        self.assertTrue(ok, message)
+        self.assertEqual((out / "a_b.txt").read_bytes(), b"hello")
 
     def test_zip_symlink_entry_is_validated_or_reports_7zip_error(self):
         archive = self.tmp / "symlink.zip"
@@ -2015,38 +1828,6 @@ class RegressionFixTests(unittest.TestCase):
             self.assertRaises(utils.OperationCancelled),
         ):
             utils._zip_scan(handle, len(raw), out.resolve())
-
-    def test_tar_symlink_shadowed_by_directory_duplicate_is_rejected(self):
-        link = tarfile.TarInfo("d")
-        link.type = tarfile.SYMTYPE
-        link.linkname = ".."
-        directory = tarfile.TarInfo("d/")
-        directory.type = tarfile.DIRTYPE
-        archive = self._make_tar("shadow.tar", [link, directory])
-        out = self.tmp / "out-shadow"
-        (out / "d").mkdir(parents=True)
-
-        self.assertFalse(utils._tar_is_complete(archive, out))
-
-    def test_compound_tar_member_named_like_inner_tar(self):
-        payload = b"member-payload"
-        inner = self.tmp / "foo.tar"
-        with tarfile.open(inner, "w") as bundle:
-            info = tarfile.TarInfo("foo.tar")
-            info.size = len(payload)
-            bundle.addfile(info, io.BytesIO(payload))
-        archive = self.tmp / "foo.tar.gz"
-        with open(inner, "rb") as source, gzip.open(archive, "wb") as target:
-            shutil.copyfileobj(source, target)
-        inner.unlink()
-        out = self.tmp / "out-compound"
-        out.mkdir()
-
-        ok, _kind, _code, message = run_sevenzip_extraction(
-            str(SEVEN_ZIP), archive, out
-        )
-        self.assertTrue(ok, message)
-        self.assertEqual((out / "foo.tar").read_bytes(), payload)
 
     def test_record_failure_handles_surrogate_filename(self):
         source = self.tmp / "bad\udcff.gma"
@@ -2116,15 +1897,14 @@ class RegressionFixTests(unittest.TestCase):
         self.assertFalse((self.tmp / "Failed-Extracts").exists())
 
     def test_failed_archive_partial_keeps_empty_directories_when_quarantine_fails(self):
-        archive = self.tmp / "bad.tar"
-        with tarfile.open(archive, "w") as bundle:
-            directory = tarfile.TarInfo("empty")
-            directory.type = tarfile.DIRTYPE
-            bundle.addfile(directory)
-            file_info = tarfile.TarInfo("a.txt")
-            file_info.size = 5
-            bundle.addfile(file_info, io.BytesIO(b"hello"))
-        archive.write_bytes(archive.read_bytes()[:2048])
+        archive = self.tmp / "bad.zip"
+        with zipfile.ZipFile(archive, "w", zipfile.ZIP_STORED) as bundle:
+            directory = zipfile.ZipInfo("empty/")
+            directory.external_attr = (0o040755 << 16) | 0x10
+            bundle.writestr(directory, b"")
+            bundle.writestr("a.txt", b"A" * 4096)
+        raw = archive.read_bytes()
+        archive.write_bytes(raw[: raw.index(b"PK\x01\x02") - 2048])
         (self.tmp / "Failed-Extracts").write_text("blocker", encoding="utf-8")
 
         summary = extract_archives.run_archive_extraction(seven_zip_path=str(SEVEN_ZIP))
@@ -2422,6 +2202,7 @@ class VersionIdentityTests(unittest.TestCase):
             bundled.unlink()
             self.assertEqual(utils._build_date(), "unknown")
 
+    @unittest.skipUnless(platform.system() == "Windows", "Windows version resource")
     def test_version_resource_translation_matches_string_table(self):
         from PyInstaller.utils.win32.versioninfo import (
             StringFileInfo,

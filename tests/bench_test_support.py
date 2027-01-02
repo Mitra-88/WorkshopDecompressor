@@ -179,6 +179,16 @@ def make_environment():
                 "sha256": _sha256("7zz"),
                 "origin": "bundled",
             },
+            "sevenzip_bridge": {
+                "version": None,
+                "sha256": _sha256("7zbridge"),
+                "origin": "bundled",
+            },
+            "sevenzip_library": {
+                "version": None,
+                "sha256": _sha256("7z.so"),
+                "origin": "bundled",
+            },
             "fastgmad": {
                 "version": "0.8.0",
                 "sha256": _sha256("fastgmad"),

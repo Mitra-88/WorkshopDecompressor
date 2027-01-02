@@ -178,21 +178,18 @@ class ArchiveOutputValidationTests(unittest.TestCase):
         self.assertIsInstance(result["seconds"], float)
         self.assertGreaterEqual(result["seconds"], 0.0)
 
-    def test_tiny_standalone_archive_workloads_pass(self):
-        for workload in ("archive_standalone_xz", "archive_standalone_bz2"):
-            with self.subTest(workload=workload):
-                run_base = self._case_dir / f"standalone-{workload}"
-                tools = dict(self.tools)
-                tools["run_dir"] = run_base
-                bench_fixtures.ensure_fixtures(
-                    tools["cache"], [workload], tools["paths"]
-                )
-                work, summary = run_archive_workload(workload, tools)
-                result = bench_fixtures.validate_output(
-                    workload, work, summary, self.capabilities
-                )
-                self.assertEqual(result["status"], "ok", result)
-                self.assertEqual(result["files"], 1)
+    def test_tiny_single_archive_workload_passes(self):
+        workload = "archive_single_7z"
+        run_base = self._case_dir / f"standalone-{workload}"
+        tools = dict(self.tools)
+        tools["run_dir"] = run_base
+        bench_fixtures.ensure_fixtures(tools["cache"], [workload], tools["paths"])
+        work, summary = run_archive_workload(workload, tools)
+        result = bench_fixtures.validate_output(
+            workload, work, summary, self.capabilities
+        )
+        self.assertEqual(result["status"], "ok", result)
+        self.assertEqual(result["files"], 1)
 
     def test_missing_output_file(self):
         dirname, filename, path = self.first_output()
@@ -360,17 +357,17 @@ class ArchiveOutputValidationTests(unittest.TestCase):
         self.assertEqual(result["status"], "unexpected_output")
         self.assertIn("unexpected_leftover_directory", result["reasons"])
 
-    def test_intermediate_tar_at_root_and_inside_output(self):
-        (self.work / "plain_00.tar").write_bytes(b"not empty")
+    def test_unexpected_archive_intermediate_rejected(self):
+        (self.work / "plain_00.bin").write_bytes(b"not empty")
         result = self.validate()
         self.assertEqual(result["status"], "unexpected_output")
-        self.assertIn("intermediate_tar_present", result["reasons"])
-        (self.work / "plain_00.tar").unlink()
+        self.assertIn("unexpected_work_entry", result["reasons"])
+        (self.work / "plain_00.bin").unlink()
         dirname = min(self.layout)
-        (self.work / dirname / "nested.tar").write_bytes(b"not empty")
+        (self.work / dirname / "nested.bin").write_bytes(b"not empty")
         result = self.validate()
         self.assertEqual(result["status"], "unexpected_output")
-        self.assertIn("intermediate_tar_present", result["reasons"])
+        self.assertIn("unexpected_output_file", result["reasons"])
 
     def test_source_left_at_root_is_unexpected_and_missing_leftover(self):
         source_name = min(p.name for p in (self.work / "Leftover").iterdir())
